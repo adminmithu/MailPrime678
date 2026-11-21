@@ -17,15 +17,39 @@ if sys.platform == "win32":
     except Exception:
         pass
 import httpx
+import inspect
 from telegram import (
     BotCommand,
-    CopyTextButton,
     KeyboardButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     Update,
 )
+
+try:
+    from telegram import CopyTextButton
+    HAS_COPY_TEXT = True
+except ImportError:
+    CopyTextButton = None
+    HAS_COPY_TEXT = False
+
+# Ensure cross-version compatibility for python-telegram-bot
+if "style" not in inspect.signature(KeyboardButton.__init__).parameters:
+    _orig_kb_init = KeyboardButton.__init__
+    def _safe_kb_init(self, *args, **kwargs):
+        kwargs.pop("style", None)
+        return _orig_kb_init(self, *args, **kwargs)
+    KeyboardButton.__init__ = _safe_kb_init
+
+if "style" not in inspect.signature(InlineKeyboardButton.__init__).parameters:
+    _orig_ikb_init = InlineKeyboardButton.__init__
+    def _safe_ikb_init(self, *args, **kwargs):
+        kwargs.pop("style", None)
+        if not HAS_COPY_TEXT:
+            kwargs.pop("copy_text", None)
+        return _orig_ikb_init(self, *args, **kwargs)
+    InlineKeyboardButton.__init__ = _safe_ikb_init
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -143,7 +167,8 @@ ADMIN_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton("💬 Send to User", style="primary"),
         ],
         [
-            KeyboardButton("🔙 Back to User Menu", style="danger"),
+            KeyboardButton("🔄 Restart Bot", style="danger"),
+            KeyboardButton("🔙 Back to User Menu", style="primary"),
         ],
     ],
     resize_keyboard=True,
@@ -1018,6 +1043,7 @@ async def admin_panel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"• 📬 আজকের মোট রিসিভ মেসেজ: <b>{analytics['today_messages']}</b> টি\n"
         f"• ⚡ বর্তমানে অটো-লিসেনার সক্রিয়: <b>{analytics['listening_now']}</b> টি মেইলে\n"
         f"• ⏳ একটানা লাইভ চলছে (Uptime): <b>{uptime_text}</b>\n"
+        f"• 🔄 এক ক্লিকে বট রিস্টার্ট ও আপডেট নোটিশ পাঠাতে <b>🔄 Restart Bot</b> চাপুন।\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"নিচের বাটনগুলো দিয়ে যেকোনো সেকশনে প্রবেশ করুন 👇"
     )
@@ -1310,6 +1336,70 @@ async def cancel_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE
     """Cancels ongoing broadcast or direct message action"""
     await update.message.reply_text("❌ অপারেশন বাতিল করা হয়েছে।", reply_markup=ADMIN_KEYBOARD)
     return ConversationHandler.END
+
+async def admin_restart_bot_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Restarts the bot with 1 click and notifies all active users"""
+    user = update.effective_user
+    if user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ আপনি এই অ্যাকশনটি চালানোর জন্য অনুমোদিত নন।")
+        return
+
+    status_msg = await update.message.reply_text(
+        "⏳ <b>বট রিস্টার্ট প্রক্রিয়া শুরু হচ্ছে...</b>\n\n"
+        "সমস্ত রেজিস্টার্ড ইউজারদের নোটিফিকেশন পাঠানো হচ্ছে, অনুগ্রহ করে একটু অপেক্ষা করুন...",
+        parse_mode=ParseMode.HTML,
+    )
+
+    # 1. Fetch all users
+    user_ids = await get_all_user_ids()
+    notified_count = 0
+
+    notice_msg = (
+        "📢 <b>সিস্টেম আপডেট নোটিফিকেশন:</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "🛠️ <b>বটের সিস্টেম আপডেট চলছে!</b>\n\n"
+        "অনুগ্রহ করে একটু অপেক্ষা করুন। খুব দ্রুতই সমস্ত সার্ভিস স্বয়ংক্রিয়ভাবে আবার সচল হয়ে যাবে।\n\n"
+        "ধন্যবাদ আপনার ধৈর্য্যের জন্য! ❤️\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "🤖 <i>MailFuetch Pro Team</i>"
+    )
+
+    # Send notice to all users except the admin (admin gets live status)
+    for uid in user_ids:
+        if uid == ADMIN_ID:
+            continue
+        try:
+            await context.bot.send_message(
+                chat_id=uid,
+                text=notice_msg,
+                parse_mode=ParseMode.HTML,
+            )
+            notified_count += 1
+            await asyncio.sleep(0.04)  # Rate limit protection (25 msgs/sec)
+        except Exception:
+            pass
+
+    await status_msg.edit_text(
+        f"✅ <b>মোট {notified_count} জন ইউজারকে আপডেট নোটিশ পাঠানো হয়েছে!</b>\n\n"
+        f"🔄 <b>বট এখন রিস্টার্ট নিচ্ছে...</b>\n"
+        f"কয়েক সেকেন্ডের মধ্যে নতুন প্রসেসে বট স্বয়ংক্রিয়ভাবে চালু হয়ে যাবে।",
+        parse_mode=ParseMode.HTML,
+    )
+
+    async def do_restart():
+        await asyncio.sleep(1.5)  # Telegram delivery buffer
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        try:
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        except Exception as e:
+            logger.error(f"os.execv failed: {e}. Falling back to sys.exit(0)")
+            sys.exit(0)
+
+    asyncio.create_task(do_restart())
 
 # ────────────────────────────────────────────────────────────────
 # 🚀 Real-time Background Polling Task (2-3 Seconds Polling)
@@ -1658,11 +1748,13 @@ def main():
     # 2. Admin Action Handlers
     app.add_handler(CommandHandler("admin", admin_panel_handler))
     app.add_handler(CommandHandler("backup", admin_backup_db_handler))
+    app.add_handler(CommandHandler("restart", admin_restart_bot_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^(👑 Admin Panel|/admin)$"), admin_panel_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^📊 Live Analytics$"), admin_live_analytics_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^👥 Users List$"), admin_users_list_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^🏆 Top (10 )?Users$"), admin_top_users_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^💾 Database Backup$"), admin_backup_db_handler))
+    app.add_handler(MessageHandler(filters.Regex(r"^🔄 Restart Bot$"), admin_restart_bot_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^🔙 Back to User Menu$"), admin_back_to_user_menu))
 
     # 3. Email Creation Handlers (1-Click)
