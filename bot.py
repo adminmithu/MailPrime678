@@ -68,6 +68,7 @@ from database import (
     toggle_auto_forward,
 )
 from muellfach import (
+    detect_service_info,
     extract_otp_code,
     get_mailbox_messages,
     get_single_mail,
@@ -607,21 +608,8 @@ async def current_inbox_handler(update: Update, context: ContextTypes.DEFAULT_TY
             or extract_otp_code(f"{sender} {subject}")
         )
 
-        lower_s = (str(sender) + " " + str(subject)).lower()
-        if "instagram" in lower_s:
-            icon = "📸"
-        elif "whatsapp" in lower_s:
-            icon = "💬"
-        elif "google" in lower_s:
-            icon = "🇬"
-        elif "telegram" in lower_s:
-            icon = "✈️"
-        elif "facebook" in lower_s or "meta" in lower_s:
-            icon = "👥"
-        elif "tiktok" in lower_s:
-            icon = "🎵"
-        else:
-            icon = "🔑" if item_code else "📖"
+        svc_name, svc_icon = detect_service_info(sender, subject, m.get("preview", ""))
+        icon = svc_icon if svc_name else ("🔑" if item_code else "📖")
 
         display_subj = f"{icon} {subject[:18]}"
 
@@ -712,21 +700,8 @@ async def check_active_inbox_callback(update: Update, context: ContextTypes.DEFA
             or extract_otp_code(f"{sender} {subject}")
         )
 
-        lower_s = (str(sender) + " " + str(subject)).lower()
-        if "instagram" in lower_s:
-            icon = "📸"
-        elif "whatsapp" in lower_s:
-            icon = "💬"
-        elif "google" in lower_s:
-            icon = "🇬"
-        elif "telegram" in lower_s:
-            icon = "✈️"
-        elif "facebook" in lower_s or "meta" in lower_s:
-            icon = "👥"
-        elif "tiktok" in lower_s:
-            icon = "🎵"
-        else:
-            icon = "🔑" if item_code else "📖"
+        svc_name, svc_icon = detect_service_info(sender, subject, m.get("preview", ""))
+        icon = svc_icon if svc_name else ("🔑" if item_code else "📖")
 
         display_subj = f"{icon} {subject[:18]}"
 
@@ -792,57 +767,7 @@ async def read_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         or extract_otp_code(f"{sender} {subject} {raw_body}", html_content=body_html)
     )
 
-    lower_all = (str(sender) + " " + str(subject) + " " + str(raw_body)).lower()
-    service_name = ""
-    service_icon = "🔑"
-    if "instagram" in lower_all:
-        service_name = "Instagram"
-        service_icon = "📸"
-    elif "whatsapp" in lower_all:
-        service_name = "WhatsApp"
-        service_icon = "💬"
-    elif "google" in lower_all:
-        service_name = "Google"
-        service_icon = "🇬"
-    elif "facebook" in lower_all or "meta" in lower_all:
-        service_name = "Facebook"
-        service_icon = "👥"
-    elif "telegram" in lower_all:
-        service_name = "Telegram"
-        service_icon = "✈️"
-    elif "tiktok" in lower_all:
-        service_name = "TikTok"
-        service_icon = "🎵"
-    elif "twitter" in lower_all or " x " in lower_all:
-        service_name = "X (Twitter)"
-        service_icon = "✖️"
-    elif "binance" in lower_all or "bybit" in lower_all or "crypto" in lower_all:
-        service_name = "Binance / Crypto"
-        service_icon = "🪙"
-    elif "steam" in lower_all:
-        service_name = "Steam"
-        service_icon = "🎮"
-    elif "discord" in lower_all:
-        service_name = "Discord"
-        service_icon = "🎮"
-    elif "microsoft" in lower_all:
-        service_name = "Microsoft"
-        service_icon = "🪟"
-    elif "netflix" in lower_all:
-        service_name = "Netflix"
-        service_icon = "🎬"
-    elif "amazon" in lower_all:
-        service_name = "Amazon"
-        service_icon = "📦"
-    elif "apple" in lower_all:
-        service_name = "Apple"
-        service_icon = "🍎"
-    elif "openai" in lower_all or "chatgpt" in lower_all:
-        service_name = "OpenAI"
-        service_icon = "🤖"
-    elif "uber" in lower_all:
-        service_name = "Uber"
-        service_icon = "🚗"
+    service_name, service_icon = detect_service_info(sender, subject, raw_body)
 
     header_title = f"{service_icon} <b>{service_name} ইমেইল বিবরণ:</b>" if service_name else "✉️ <b>ইমেইল বিবরণ:</b>"
     code_label = f"{service_name} OTP" if service_name else "OTP / Code"
@@ -1394,7 +1319,7 @@ async def background_inbox_poller(app: Application):
     """Polls muellfach.de every 2-3 seconds for active users and forwards new mails"""
     logger.info("Real-time auto-inbox poller started.")
     
-    timeout_cfg = httpx.Timeout(10.0, connect=5.0)
+    timeout_cfg = httpx.Timeout(5.0, connect=2.5)
     async with httpx.AsyncClient(timeout=timeout_cfg) as client:
         while True:
             try:
@@ -1434,8 +1359,11 @@ async def background_inbox_poller(app: Application):
                                 if already_seen:
                                     continue
 
-                                # Fetch full mail details
-                                full_mail = await get_single_mail(client, email, mid)
+                                # Fetch full mail details with fast timeout so OTP is never delayed
+                                try:
+                                    full_mail = await asyncio.wait_for(get_single_mail(client, email, mid), timeout=1.5)
+                                except Exception:
+                                    full_mail = None
                                 if full_mail:
                                     subject = full_mail.get("subject") or "(No Subject)"
                                     sender = (
@@ -1469,57 +1397,7 @@ async def background_inbox_poller(app: Application):
                                 )
 
                                 # Smart Service Name and Icon Detection for clean branding
-                                lower_all = (str(sender) + " " + str(subject) + " " + str(body_raw)).lower()
-                                service_name = ""
-                                service_icon = "🔑"
-                                if "instagram" in lower_all:
-                                    service_name = "Instagram"
-                                    service_icon = "📸"
-                                elif "whatsapp" in lower_all:
-                                    service_name = "WhatsApp"
-                                    service_icon = "💬"
-                                elif "google" in lower_all:
-                                    service_name = "Google"
-                                    service_icon = "🇬"
-                                elif "facebook" in lower_all or "meta" in lower_all:
-                                    service_name = "Facebook"
-                                    service_icon = "👥"
-                                elif "telegram" in lower_all:
-                                    service_name = "Telegram"
-                                    service_icon = "✈️"
-                                elif "tiktok" in lower_all:
-                                    service_name = "TikTok"
-                                    service_icon = "🎵"
-                                elif "twitter" in lower_all or " x " in lower_all:
-                                    service_name = "X (Twitter)"
-                                    service_icon = "✖️"
-                                elif "binance" in lower_all or "bybit" in lower_all or "crypto" in lower_all:
-                                    service_name = "Binance / Crypto"
-                                    service_icon = "🪙"
-                                elif "steam" in lower_all:
-                                    service_name = "Steam"
-                                    service_icon = "🎮"
-                                elif "discord" in lower_all:
-                                    service_name = "Discord"
-                                    service_icon = "🎮"
-                                elif "microsoft" in lower_all:
-                                    service_name = "Microsoft"
-                                    service_icon = "🪟"
-                                elif "netflix" in lower_all:
-                                    service_name = "Netflix"
-                                    service_icon = "🎬"
-                                elif "amazon" in lower_all:
-                                    service_name = "Amazon"
-                                    service_icon = "📦"
-                                elif "apple" in lower_all:
-                                    service_name = "Apple"
-                                    service_icon = "🍎"
-                                elif "openai" in lower_all or "chatgpt" in lower_all:
-                                    service_name = "OpenAI"
-                                    service_icon = "🤖"
-                                elif "uber" in lower_all:
-                                    service_name = "Uber"
-                                    service_icon = "🚗"
+                                service_name, service_icon = detect_service_info(sender, subject, body_raw)
 
                                 if service_name and otp:
                                     title_header = f"{service_icon} <b>{service_name} ভেরিফিকেশন কোড এসেছে!</b>"

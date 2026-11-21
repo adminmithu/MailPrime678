@@ -109,7 +109,7 @@ async def sync_mailbox(client: httpx.AsyncClient):
             f"{MUELLFACH_BASE_URL}/ajax.php",
             params={"action": "sync"},
             headers=HEADERS,
-            timeout=8.0,
+            timeout=4.0,
         )
         if resp.status_code == 200:
             return True
@@ -125,7 +125,7 @@ async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
             f"{MUELLFACH_BASE_URL}/ajax.php",
             params={"action": "list", "address": email, "since": 0},
             headers=HEADERS,
-            timeout=8.0,
+            timeout=5.0,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -140,7 +140,7 @@ async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
         resp = await client.get(
             f"{MUELLFACH_BASE_URL}/api/v1/inbox/{email}",
             headers=HEADERS_V1,
-            timeout=8.0,
+            timeout=5.0,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -160,7 +160,7 @@ async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
             f"{MUELLFACH_BASE_URL}/ajax.php",
             params={"action": "mail", "id": mail_id, "address": email},
             headers=HEADERS,
-            timeout=8.0,
+            timeout=4.0,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -174,7 +174,7 @@ async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
         resp = await client.get(
             f"{MUELLFACH_BASE_URL}/api/v1/inbox/{email}/{mail_id}",
             headers=HEADERS_V1,
-            timeout=8.0,
+            timeout=4.0,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -366,3 +366,85 @@ def extract_otp_code(text: str, html_content: str = "") -> str | None:
                 return clean_val(fb.group(1))
 
     return None
+
+KNOWN_SERVICES = [
+    ("AdsPower", "⚡", ["adspower"]),
+    ("Instagram", "📸", ["instagram"]),
+    ("WhatsApp", "💬", ["whatsapp"]),
+    ("Google", "🇬", ["google", "gmail", "youtube"]),
+    ("Facebook", "👥", [r"\bfacebook\b", r"\bmeta\b"]),
+    ("Telegram", "✈️", ["telegram"]),
+    ("TikTok", "🎵", ["tiktok", "byteplus"]),
+    ("X (Twitter)", "✖️", ["twitter", r"\bx\b"]),
+    ("Binance", "🪙", ["binance"]),
+    ("Bybit", "🪙", ["bybit"]),
+    ("Steam", "🎮", ["steam", "valvesoftware"]),
+    ("Discord", "🎮", ["discord"]),
+    ("Microsoft", "🪟", ["microsoft", "outlook", "azure"]),
+    ("Netflix", "🎬", ["netflix"]),
+    ("Amazon", "📦", ["amazon", "aws"]),
+    ("Apple", "🍎", ["apple", "icloud"]),
+    ("OpenAI", "🤖", ["openai", "chatgpt"]),
+    ("Uber", "🚗", ["uber"]),
+    ("PayPal", "💳", ["paypal"]),
+    ("GitHub", "🐙", ["github"]),
+    ("LinkedIn", "💼", ["linkedin"]),
+    ("Spotify", "🎧", ["spotify"]),
+    ("Roblox", "🧱", ["roblox"]),
+    ("Snapchat", "👻", ["snapchat"]),
+    ("Pinterest", "📌", ["pinterest"]),
+    ("Reddit", "🤖", ["reddit"]),
+]
+
+GENERIC_NAMES = {
+    "unknown", "noreply", "no-reply", "notification", "notifications",
+    "support", "service", "team", "info", "mailer", "system", "admin", "mail"
+}
+
+def detect_service_info(sender: str, subject: str, body: str = "") -> tuple[str, str]:
+    """
+    Accurately detects service brand name and icon.
+    Prioritizes sender and subject so footer links (like 'Follow us on Facebook')
+    never misidentify the brand.
+    """
+    sender_clean = str(sender or "").strip()
+    subject_clean = str(subject or "").strip()
+
+    # 1. Strip URLs and footer social invite phrases from body
+    body_clean = re.sub(r'https?://\S+', ' ', str(body or ''))
+    body_clean = re.sub(r'(?:follow|contact|find|join)\s+us\s+(?:on|via|at)[^.\n\r]+', ' ', body_clean, flags=re.IGNORECASE)
+
+    # 2. Primary check: sender + subject
+    pri_text = f"{sender_clean} {subject_clean}".lower()
+    for name, icon, patterns in KNOWN_SERVICES:
+        for p in patterns:
+            pattern = p if p.startswith(r"\b") else re.escape(p)
+            if re.search(pattern, pri_text, re.IGNORECASE):
+                return name, icon
+
+    # 3. Secondary check: clean body
+    for name, icon, patterns in KNOWN_SERVICES:
+        for p in patterns:
+            pattern = p if p.startswith(r"\b") else r"\b" + re.escape(p) + r"\b"
+            if re.search(pattern, body_clean, re.IGNORECASE):
+                return name, icon
+
+    # 4. Smart Brand Extractor from sender or email domain
+    if sender_clean and sender_clean.lower() not in GENERIC_NAMES and not sender_clean.isdigit():
+        if "@" in sender_clean:
+            domain_part = sender_clean.split("@")[-1].split(".")[0]
+            if domain_part.lower() not in GENERIC_NAMES and len(domain_part) >= 3:
+                return domain_part.title(), "🔑"
+        else:
+            s_name = re.sub(r'[^a-zA-Z0-9\s]', '', sender_clean).strip()
+            if s_name and s_name.lower() not in GENERIC_NAMES and len(s_name) <= 25:
+                return s_name.title(), "🔑"
+
+    # 5. Smart Brand from Subject: e.g. "AdsPower Sign Up..."
+    first_word = subject_clean.split()[0] if subject_clean else ""
+    first_word_clean = re.sub(r'[^a-zA-Z0-9]', '', first_word).strip()
+    if first_word_clean and first_word_clean.lower() not in GENERIC_NAMES and len(first_word_clean) >= 3:
+        if first_word_clean.lower() not in {"your", "the", "new", "welcome", "please", "confirm", "verify", "security"}:
+            return first_word_clean.title(), "🔑"
+
+    return "", "🔑"
