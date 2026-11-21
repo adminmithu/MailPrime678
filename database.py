@@ -1,6 +1,9 @@
+import logging
 import aiosqlite
 from datetime import datetime, timedelta
 from config import DB_PATH, RETENTION_DAYS
+
+logger = logging.getLogger("Database")
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:

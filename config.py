@@ -10,8 +10,10 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "8929349073"))
 # Domain & Platform Configuration
 DOMAIN = os.getenv("DOMAIN", "muellfach.de")
 MUELLFACH_BASE_URL = os.getenv("MUELLFACH_BASE_URL", f"https://www.{DOMAIN}")
-MUELLFACH_SYNC_URL = f"{MUELLFACH_BASE_URL}/sync.php"
-MUELLFACH_API_URL = f"{MUELLFACH_BASE_URL}/api.php"
+MUELLFACH_AJAX_URL = f"{MUELLFACH_BASE_URL}/ajax.php"
+MUELLFACH_API_V1_URL = f"{MUELLFACH_BASE_URL}/api/v1"
+MUELLFACH_SYNC_URL = f"{MUELLFACH_AJAX_URL}?action=sync"
+MUELLFACH_API_URL = MUELLFACH_AJAX_URL
 
 # Database Path (configurable for persistent volume on Render/Railway)
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "mailfuetch.db"))

@@ -1,54 +1,188 @@
 import re
 import html
+from datetime import datetime
 import httpx
-from config import MUELLFACH_SYNC_URL, MUELLFACH_API_URL
+from config import (
+    MUELLFACH_BASE_URL,
+    MUELLFACH_AJAX_URL,
+    MUELLFACH_API_V1_URL,
+    MUELLFACH_SYNC_URL,
+    MUELLFACH_API_URL,
+)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "application/json, text/javascript, */*; q=0.01",
+    "X-Requested-With": "muellfach",
     "Referer": "https://www.muellfach.de/",
 }
+
+HEADERS_V1 = {
+    "User-Agent": "MailPrimeBot/1.0",
+    "Accept": "application/json",
+}
+
+def format_received_date(val) -> str:
+    """Safely converts unix timestamp or string to human-readable date"""
+    if not val:
+        return ""
+    if isinstance(val, (int, float)):
+        try:
+            return datetime.fromtimestamp(val).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return str(val)
+    return str(val)
+
+def _normalize_mail_summary(item: dict) -> dict:
+    """Normalizes mail item from list response so bot handlers work seamlessly"""
+    if not isinstance(item, dict):
+        return {}
+    mid = item.get("id")
+    subject = item.get("subject") or "(No Subject)"
+    preview = item.get("preview") or ""
+
+    from_val = item.get("from")
+    if isinstance(from_val, dict):
+        sender_name = from_val.get("name") or from_val.get("email") or "Unknown"
+        sender_email = from_val.get("email") or ""
+    elif isinstance(from_val, str):
+        sender_name = from_val
+        sender_email = from_val
+    else:
+        sender_name = item.get("sender_name") or item.get("sender_email") or "Unknown"
+        sender_email = item.get("sender_email") or ""
+
+    rec_at = item.get("received_at")
+    date_str = format_received_date(rec_at) or item.get("received_iso") or ""
+
+    return {
+        "id": mid,
+        "subject": subject,
+        "sender_name": sender_name,
+        "sender_email": sender_email,
+        "received_at": date_str,
+        "preview": preview,
+        "attachments": item.get("attachments", 0),
+        "raw": item,
+    }
+
+def _normalize_mail_detail(item: dict) -> dict:
+    """Normalizes single mail detail response for full view and OTP extraction"""
+    if not isinstance(item, dict):
+        return {}
+    mid = item.get("id")
+    subject = item.get("subject") or "(No Subject)"
+
+    from_val = item.get("from")
+    if isinstance(from_val, dict):
+        sender_name = from_val.get("name") or from_val.get("email") or "Unknown"
+        sender_email = from_val.get("email") or ""
+    elif isinstance(from_val, str):
+        sender_name = from_val
+        sender_email = from_val
+    else:
+        sender_name = item.get("sender_name") or item.get("sender_email") or "Unknown"
+        sender_email = item.get("sender_email") or ""
+
+    rec_at = item.get("received_at")
+    date_str = format_received_date(rec_at) or item.get("received_iso") or ""
+
+    body_html = item.get("html") or item.get("body_html", "")
+    body_text = item.get("text") or item.get("body_text") or strip_html_tags(body_html) or item.get("text_html", "")
+
+    return {
+        "id": mid,
+        "subject": subject,
+        "sender_name": sender_name,
+        "sender_email": sender_email,
+        "received_at": date_str,
+        "body_text": body_text,
+        "body_html": body_html,
+        "to": item.get("to", ""),
+        "raw": item,
+    }
 
 async def sync_mailbox(client: httpx.AsyncClient):
     """Triggers IMAP fetch on muellfach.de server"""
     try:
-        resp = await client.get(MUELLFACH_SYNC_URL, headers=HEADERS, timeout=8.0)
-        return resp.status_code == 200
+        resp = await client.get(
+            f"{MUELLFACH_BASE_URL}/ajax.php",
+            params={"action": "sync"},
+            headers=HEADERS,
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            return True
     except Exception:
-        return False
+        pass
+    return False
 
 async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
-    """Fetches list of received emails for a given address"""
+    """Fetches list of received emails for a given address with automatic API fallbacks"""
+    # 1. Primary: ajax.php?action=list
     try:
         resp = await client.get(
-            MUELLFACH_API_URL,
-            params={"action": "mails", "address": email},
+            f"{MUELLFACH_BASE_URL}/ajax.php",
+            params={"action": "list", "address": email, "since": 0},
             headers=HEADERS,
             timeout=8.0,
         )
         if resp.status_code == 200:
             data = resp.json()
-            if data.get("status") == "ok":
-                return data.get("mails", [])
+            if data.get("ok") is True or data.get("status") == "ok":
+                raw_mails = data.get("mails", [])
+                return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
     except Exception:
         pass
+
+    # 2. Fallback: official REST API /api/v1/inbox/{email}
+    try:
+        resp = await client.get(
+            f"{MUELLFACH_BASE_URL}/api/v1/inbox/{email}",
+            headers=HEADERS_V1,
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok") is True:
+                raw_mails = data.get("mails", [])
+                return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
+    except Exception:
+        pass
+
     return []
 
 async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
-    """Fetches full content of an email by id"""
+    """Fetches full content of an email by id with automatic API fallbacks"""
+    # 1. Primary: ajax.php?action=mail
     try:
         resp = await client.get(
-            MUELLFACH_API_URL,
+            f"{MUELLFACH_BASE_URL}/ajax.php",
             params={"action": "mail", "id": mail_id, "address": email},
             headers=HEADERS,
             timeout=8.0,
         )
         if resp.status_code == 200:
             data = resp.json()
-            if data.get("status") == "ok" and data.get("mail"):
-                return data["mail"]
+            if (data.get("ok") is True or data.get("status") == "ok") and data.get("mail"):
+                return _normalize_mail_detail(data["mail"])
     except Exception:
         pass
+
+    # 2. Fallback: official REST API /api/v1/inbox/{email}/{mail_id}
+    try:
+        resp = await client.get(
+            f"{MUELLFACH_BASE_URL}/api/v1/inbox/{email}/{mail_id}",
+            headers=HEADERS_V1,
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok") is True and data.get("mail"):
+                return _normalize_mail_detail(data["mail"])
+    except Exception:
+        pass
+
     return None
 
 def strip_html_tags(html_content: str) -> str:

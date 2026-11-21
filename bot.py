@@ -603,6 +603,7 @@ async def current_inbox_handler(update: Update, context: ContextTypes.DEFAULT_TY
         item_code = (
             await get_saved_otp(active_email, mid)
             or extract_otp_code(subject)
+            or extract_otp_code(m.get("preview", ""))
             or extract_otp_code(f"{sender} {subject}")
         )
 
@@ -707,6 +708,7 @@ async def check_active_inbox_callback(update: Update, context: ContextTypes.DEFA
         item_code = (
             await get_saved_otp(active_email, mid)
             or extract_otp_code(subject)
+            or extract_otp_code(m.get("preview", ""))
             or extract_otp_code(f"{sender} {subject}")
         )
 
@@ -1455,13 +1457,14 @@ async def background_inbox_poller(app: Application):
                                         or "Unknown"
                                     )
                                     date_str = mail_item.get("received_at", "")
-                                    body_raw = ""
+                                    body_raw = mail_item.get("preview", "")
                                     body_html = ""
 
                                 # Universal multi-stage OTP detection across all services worldwide
                                 otp = (
                                     extract_otp_code(subject)
                                     or extract_otp_code(body_raw, html_content=body_html)
+                                    or extract_otp_code(mail_item.get("preview", ""))
                                     or extract_otp_code(f"{sender} {subject} {body_raw}", html_content=body_html)
                                 )
 
