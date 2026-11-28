@@ -449,3 +449,89 @@ def detect_service_info(sender: str, subject: str, body: str = "") -> tuple[str,
             return first_word_clean.title(), "🔑"
 
     return "", "🔑"
+
+
+LINK_BLACKLIST_RE = re.compile(
+    r'(?:unsubscribe|opt[-_]?out|privacy|terms|policy|cookie|help\.|support\.|/help|/support|/faq|'
+    r'facebook\.com|fb\.com|twitter\.com|x\.com|instagram\.com|linkedin\.com|youtube\.com|'
+    r'tiktok\.com|t\.me/|telegram\.me|discord\.gg|play\.google\.com|apps\.apple\.com|'
+    r'/download\b|\.(?:png|jpe?g|gif|svg|webp|ico|css|js)(?:\?|$))',
+    re.IGNORECASE,
+)
+
+VERIFY_LABEL_RE = re.compile(
+    r'(?:verify|confirm|activate|activation|validate|accept\s+invite|complete\s+(?:sign|reg)|'
+    r'reset\s+password|sign\s*in|log\s*in|magic\s+link|click\s+here|continue|get\s+started|'
+    r'bestätigen|verifizieren|aktivieren|ভেরিফাই|কনফার্ম)',
+    re.IGNORECASE,
+)
+
+VERIFY_URL_RE = re.compile(
+    r'(?:verify|confirm|activate|activation|validate|token=|oobcode=|magic|one[-_]?time|'
+    r'email[-_]?verif|confirm[-_]?email|verify[-_]?email|auth/callback|action=verify|'
+    r'signup/confirm|account/confirm|reset[-_]?password)',
+    re.IGNORECASE,
+)
+
+
+def _clean_candidate_url(raw_url: str) -> str:
+    url = html.unescape(raw_url or "").strip()
+    url = url.rstrip(".,;)]}'\"")
+    if not url.startswith(("http://", "https://")) or " " in url or len(url) > 2000:
+        return ""
+    return url
+
+
+def extract_verification_link(text: str, html_content: str = "") -> str | None:
+    """
+    Extracts the primary verification / confirmation / magic-login link from an email,
+    ignoring unsubscribe, social media, image, and help/footer links.
+    """
+    if not text and not html_content:
+        return None
+
+    best_url = None
+    best_score = 0
+
+    # 1. Inspect HTML <a> tags first (buttons and links have clear labels)
+    if html_content:
+        for m in re.finditer(
+            r'<a\s+[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>([\s\S]*?)</a>',
+            html_content,
+            re.IGNORECASE,
+        ):
+            url = _clean_candidate_url(m.group(1))
+            if not url or LINK_BLACKLIST_RE.search(url):
+                continue
+            label = html.unescape(re.sub(r'<[^>]+>', ' ', m.group(2))).strip()
+            if LINK_BLACKLIST_RE.search(label):
+                continue
+
+            score = 0
+            if VERIFY_LABEL_RE.search(label):
+                score += 5
+            if VERIFY_URL_RE.search(url):
+                score += 4
+            if "?" in url and len(url) > 35:
+                score += 1
+
+            if score >= 4 and score > best_score:
+                best_score = score
+                best_url = url
+
+    if best_url and best_score >= 5:
+        return best_url
+
+    # 2. Scan plain text & HTML URLs for explicit verification URL patterns
+    combined = f"{text or ''}\n{html_content or ''}"
+    for m in re.finditer(r'https?://[^\s"\'<>()]+', combined):
+        url = _clean_candidate_url(m.group(0))
+        if not url or LINK_BLACKLIST_RE.search(url):
+            continue
+        if VERIFY_URL_RE.search(url):
+            score = 4 + (1 if "?" in url and len(url) > 35 else 0)
+            if score > best_score:
+                best_score = score
+                best_url = url
+
+    return best_url

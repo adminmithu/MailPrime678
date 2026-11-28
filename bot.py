@@ -97,6 +97,7 @@ from muellfach import (
     LAST_API_STATUS,
     detect_service_info,
     extract_otp_code,
+    extract_verification_link,
     get_mailbox_messages,
     get_single_mail,
     strip_html_tags,
@@ -796,6 +797,8 @@ async def read_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         or extract_otp_code(f"{sender} {subject} {raw_body}", html_content=body_html)
     )
 
+    verify_link = extract_verification_link(raw_body, html_content=body_html)
+
     service_name, service_icon = detect_service_info(sender, subject, raw_body)
 
     header_title = f"{service_icon} <b>{service_name} ইমেইল বিবরণ:</b>" if service_name else "✉️ <b>ইমেইল বিবরণ:</b>"
@@ -828,6 +831,10 @@ async def read_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if otp:
         keyboard_rows.append([
             InlineKeyboardButton(f"📋 {otp}", copy_text=CopyTextButton(text=otp), style="success")
+        ])
+    if verify_link:
+        keyboard_rows.append([
+            InlineKeyboardButton("🔗 Verify Now", url=verify_link, style="success")
         ])
     keyboard_rows.append([
         InlineKeyboardButton("⬅️ ইনবক্স", callback_data="check_active_inbox", style="primary"),
@@ -1511,6 +1518,9 @@ async def background_inbox_poller(app: Application):
                                         or extract_otp_code(f"{sender} {subject} {body_raw}", html_content=body_html)
                                     )
 
+                                    # Extract verification link if present
+                                    verify_link = extract_verification_link(body_raw, html_content=body_html)
+
                                     # Smart Service Name and Icon Detection for clean branding
                                     service_name, service_icon = detect_service_info(sender, subject, body_raw)
 
@@ -1533,6 +1543,11 @@ async def background_inbox_poller(app: Application):
                                             f"━━━━━━━━━━━━━━━━━━━━━\n"
                                             f"🔑 <b>{code_title}:</b> <code>{html.escape(str(otp))}</code>\n"
                                             f"<i>(নিচের বাটনে ট্যাপ করলেই কোড কপি হবে)</i>\n"
+                                        )
+                                    elif verify_link:
+                                        otp_section = (
+                                            f"━━━━━━━━━━━━━━━━━━━━━\n"
+                                            f"🔗 <b>Verification Link:</b> নিচের <b>🔗 Verify Now</b> বাটনে চাপুন\n"
                                         )
 
                                     body_snippet = (
@@ -1568,6 +1583,14 @@ async def background_inbox_poller(app: Application):
                                             InlineKeyboardButton(
                                                 f"📋 {otp}",
                                                 copy_text=CopyTextButton(text=otp),
+                                                style="success",
+                                            )
+                                        ])
+                                    if verify_link:
+                                        keyboard_rows.append([
+                                            InlineKeyboardButton(
+                                                "🔗 Verify Now",
+                                                url=verify_link,
                                                 style="success",
                                             )
                                         ])
