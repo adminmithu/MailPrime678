@@ -118,14 +118,13 @@ async def sync_mailbox(client: httpx.AsyncClient):
     return False
 
 async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
-    """Fetches list of received emails for a given address with automatic API fallbacks"""
-    # 1. Primary: ajax.php?action=list
+    """Fetches list of received emails for a given address via fast direct ajax endpoint"""
     try:
         resp = await client.get(
             f"{MUELLFACH_BASE_URL}/ajax.php",
             params={"action": "list", "address": email, "since": 0},
             headers=HEADERS,
-            timeout=5.0,
+            timeout=4.0,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -134,33 +133,16 @@ async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
                 return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
     except Exception:
         pass
-
-    # 2. Fallback: official REST API /api/v1/inbox/{email}
-    try:
-        resp = await client.get(
-            f"{MUELLFACH_BASE_URL}/api/v1/inbox/{email}",
-            headers=HEADERS_V1,
-            timeout=5.0,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("ok") is True:
-                raw_mails = data.get("mails", [])
-                return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
-    except Exception:
-        pass
-
     return []
 
 async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
-    """Fetches full content of an email by id with automatic API fallbacks"""
-    # 1. Primary: ajax.php?action=mail
+    """Fetches full content of an email by id via fast direct ajax endpoint"""
     try:
         resp = await client.get(
             f"{MUELLFACH_BASE_URL}/ajax.php",
             params={"action": "mail", "id": mail_id, "address": email},
             headers=HEADERS,
-            timeout=4.0,
+            timeout=3.5,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -168,21 +150,6 @@ async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
                 return _normalize_mail_detail(data["mail"])
     except Exception:
         pass
-
-    # 2. Fallback: official REST API /api/v1/inbox/{email}/{mail_id}
-    try:
-        resp = await client.get(
-            f"{MUELLFACH_BASE_URL}/api/v1/inbox/{email}/{mail_id}",
-            headers=HEADERS_V1,
-            timeout=4.0,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("ok") is True and data.get("mail"):
-                return _normalize_mail_detail(data["mail"])
-    except Exception:
-        pass
-
     return None
 
 def strip_html_tags(html_content: str) -> str:

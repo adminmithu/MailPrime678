@@ -109,6 +109,11 @@ async def set_active_email(user_id: int, email: str | None):
             "UPDATE users SET active_email = ? WHERE user_id = ?",
             (email, user_id)
         )
+        if email:
+            await db.execute(
+                "UPDATE saved_emails SET created_at = CURRENT_TIMESTAMP WHERE user_id = ? AND email = ?",
+                (user_id, email)
+            )
         await db.commit()
 
 async def toggle_auto_forward(user_id: int) -> int:
@@ -239,12 +244,16 @@ async def get_email_by_message_id(message_id: int) -> str | None:
             return row[0] if row else None
 
 async def get_active_users_to_poll():
-    """Returns list of (user_id, active_email) for users with active_email and auto_forward=1"""
+    """Returns list of (user_id, active_email) for recently active users (within last 48 hours or fresh)"""
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("""
-            SELECT user_id, active_email
-            FROM users
-            WHERE active_email IS NOT NULL AND active_email != '' AND auto_forward = 1
+            SELECT DISTINCT u.user_id, u.active_email
+            FROM users u
+            LEFT JOIN saved_emails s ON u.user_id = s.user_id AND u.active_email = s.email
+            WHERE u.active_email IS NOT NULL 
+              AND u.active_email != '' 
+              AND u.auto_forward = 1
+              AND (s.created_at IS NULL OR datetime(s.created_at) >= datetime('now', '-2 days'))
         """) as cursor:
             return await cursor.fetchall()
 

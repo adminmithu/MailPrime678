@@ -1405,22 +1405,33 @@ async def admin_restart_bot_handler(update: Update, context: ContextTypes.DEFAUL
 # 🚀 Real-time Background Polling Task (2-3 Seconds Polling)
 # ────────────────────────────────────────────────────────────────
 
+async def background_sync_worker(client: httpx.AsyncClient):
+    """Periodically triggers IMAP sync on muellfach server every 5 seconds without blocking polling"""
+    logger.info("Real-time IMAP sync worker started (5s interval).")
+    while True:
+        try:
+            await sync_mailbox(client)
+        except Exception:
+            pass
+        await asyncio.sleep(5.0)
+
 async def background_inbox_poller(app: Application):
-    """Polls muellfach.de every 2-3 seconds for active users and forwards new mails"""
+    """Polls muellfach.de rapidly for active users and forwards new mails in real-time"""
     logger.info("Real-time auto-inbox poller started.")
     
-    timeout_cfg = httpx.Timeout(5.0, connect=2.5)
-    async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+    timeout_cfg = httpx.Timeout(4.0, connect=2.0)
+    limits_cfg = httpx.Limits(max_keepalive_connections=20, max_connections=30, keepalive_expiry=30.0)
+    async with httpx.AsyncClient(timeout=timeout_cfg, limits=limits_cfg) as client:
+        # Run periodic IMAP sync in its own background task so it never blocks or throttles inbox polling
+        asyncio.create_task(background_sync_worker(client))
+
         while True:
             try:
-                # 1. Fetch all users who have an active email and auto_forward enabled
+                # 1. Fetch active users (recently active within last 48 hours)
                 active_users = await get_active_users_to_poll()
                 if not active_users:
                     await asyncio.sleep(POLL_INTERVAL)
                     continue
-
-                # 2. Trigger IMAP sync on muellfach server to pull incoming emails
-                await sync_mailbox(client)
 
                 # Group user_ids by active_email
                 email_to_users = {}
@@ -1429,7 +1440,7 @@ async def background_inbox_poller(app: Application):
                         email_to_users[email] = []
                     email_to_users[email].append(uid)
 
-                # 3. Check inbox for each unique active email in parallel
+                # 2. Check inbox for each unique active email in parallel
                 sem = asyncio.Semaphore(15)
 
                 async def process_user_mailbox(email: str, uids: list[int]):
