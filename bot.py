@@ -31,7 +31,9 @@ try:
     from telegram import CopyTextButton
     HAS_COPY_TEXT = True
 except ImportError:
-    CopyTextButton = None
+    class CopyTextButton:
+        def __init__(self, text: str = ""):
+            self.text = text
     HAS_COPY_TEXT = False
 
 # Ensure cross-version compatibility for python-telegram-bot
@@ -92,12 +94,14 @@ from database import (
     toggle_auto_forward,
 )
 from muellfach import (
+    LAST_API_STATUS,
     detect_service_info,
     extract_otp_code,
     get_mailbox_messages,
     get_single_mail,
     strip_html_tags,
     sync_mailbox,
+    sync_mailbox_with_status,
 )
 
 # Logging configuration
@@ -1072,6 +1076,8 @@ async def admin_live_analytics_handler(update: Update, context: ContextTypes.DEF
         f"📬 <b>আজকের মোট মেসেজ:</b> <b>{analytics['today_messages']}</b> টি\n"
         f"⚡ <b>বর্তমানে রিয়েল-টাইম লিসেনিং:</b> <b>{analytics['listening_now']}</b> টি মেইলে\n"
         f"⏳ <b>একটানা লাইভ চলছে (Uptime):</b> <b>{uptime_text}</b>\n"
+        f"🌐 <b>API Sync:</b> <code>{html.escape(LAST_API_STATUS.get('sync', 'N/A'))}</code>\n"
+        f"📥 <b>API List:</b> <code>{html.escape(LAST_API_STATUS.get('list', 'N/A'))}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=ADMIN_KEYBOARD)
@@ -1405,15 +1411,22 @@ async def admin_restart_bot_handler(update: Update, context: ContextTypes.DEFAUL
 # 🚀 Real-time Background Polling Task (2-3 Seconds Polling)
 # ────────────────────────────────────────────────────────────────
 
-async def background_sync_worker(client: httpx.AsyncClient):
-    """Periodically triggers IMAP sync on muellfach server every 5 seconds without blocking polling"""
-    logger.info("Real-time IMAP sync worker started (5s interval).")
+async def background_sync_worker(client: httpx.AsyncClient, active_flag: list[bool]):
+    """Periodically triggers IMAP sync when users are active, with smart backoff on limit"""
+    logger.info("Real-time IMAP sync worker started (6s base interval).")
     while True:
+        sleep_sec = 6.0
         try:
-            await sync_mailbox(client)
+            if active_flag[0]:
+                ok, reason = await sync_mailbox_with_status(client)
+                if reason == "limit" or reason == "http_429":
+                    # Back off to let muellfach rate-limit window clear
+                    sleep_sec = 15.0
+        except asyncio.CancelledError:
+            break
         except Exception:
             pass
-        await asyncio.sleep(5.0)
+        await asyncio.sleep(sleep_sec)
 
 async def background_inbox_poller(app: Application):
     """Polls muellfach.de rapidly for active users and forwards new mails in real-time"""
@@ -1422,210 +1435,213 @@ async def background_inbox_poller(app: Application):
     timeout_cfg = httpx.Timeout(4.0, connect=2.0)
     limits_cfg = httpx.Limits(max_keepalive_connections=20, max_connections=30, keepalive_expiry=30.0)
     async with httpx.AsyncClient(timeout=timeout_cfg, limits=limits_cfg) as client:
-        # Run periodic IMAP sync in its own background task so it never blocks or throttles inbox polling
-        asyncio.create_task(background_sync_worker(client))
+        active_flag = [False]
+        sync_task = asyncio.create_task(background_sync_worker(client, active_flag))
+        try:
+            while True:
+                try:
+                    # 1. Fetch active users (recently active within last 48 hours)
+                    active_users = await get_active_users_to_poll()
+                    active_flag[0] = bool(active_users)
+                    if not active_users:
+                        await asyncio.sleep(POLL_INTERVAL)
+                        continue
 
-        while True:
-            try:
-                # 1. Fetch active users (recently active within last 48 hours)
-                active_users = await get_active_users_to_poll()
-                if not active_users:
-                    await asyncio.sleep(POLL_INTERVAL)
-                    continue
+                    # Group user_ids by active_email
+                    email_to_users = {}
+                    for uid, email in active_users:
+                        if email not in email_to_users:
+                            email_to_users[email] = []
+                        email_to_users[email].append(uid)
 
-                # Group user_ids by active_email
-                email_to_users = {}
-                for uid, email in active_users:
-                    if email not in email_to_users:
-                        email_to_users[email] = []
-                    email_to_users[email].append(uid)
+                    # 2. Check inbox for each unique active email in parallel
+                    sem = asyncio.Semaphore(15)
 
-                # 2. Check inbox for each unique active email in parallel
-                sem = asyncio.Semaphore(15)
+                    async def process_user_mailbox(email: str, uids: list[int]):
+                        async with sem:
+                            try:
+                                mails = await get_mailbox_messages(client, email)
+                                if not mails:
+                                    return
 
-                async def process_user_mailbox(email: str, uids: list[int]):
-                    async with sem:
-                        try:
-                            mails = await get_mailbox_messages(client, email)
-                            if not mails:
-                                return
+                                # Process in arrival order (oldest first, newest last) like real SMS
+                                for mail_item in reversed(mails):
+                                    mid = mail_item.get("id")
+                                    if not mid:
+                                        continue
 
-                            # Process in arrival order (oldest first, newest last) like real SMS
-                            for mail_item in reversed(mails):
-                                mid = mail_item.get("id")
-                                if not mid:
-                                    continue
+                                    already_seen = await is_message_seen(email, mid)
+                                    if already_seen:
+                                        continue
 
-                                already_seen = await is_message_seen(email, mid)
-                                if already_seen:
-                                    continue
+                                    # Fetch full mail details with fast timeout so OTP is never delayed
+                                    try:
+                                        full_mail = await asyncio.wait_for(get_single_mail(client, email, mid), timeout=1.5)
+                                    except Exception:
+                                        full_mail = None
+                                    if full_mail:
+                                        subject = full_mail.get("subject") or "(No Subject)"
+                                        sender = (
+                                            full_mail.get("sender_name")
+                                            or full_mail.get("sender_email")
+                                            or "Unknown"
+                                        )
+                                        date_str = full_mail.get("received_at", "")
+                                        body_raw = full_mail.get("body_text") or strip_html_tags(
+                                            full_mail.get("body_html", "")
+                                        )
+                                        body_html = full_mail.get("body_html", "")
+                                    else:
+                                        # Fallback to mail_item data so email is never lost!
+                                        subject = mail_item.get("subject") or "(No Subject)"
+                                        sender = (
+                                            mail_item.get("sender_name")
+                                            or mail_item.get("sender_email")
+                                            or "Unknown"
+                                        )
+                                        date_str = mail_item.get("received_at", "")
+                                        body_raw = mail_item.get("preview", "")
+                                        body_html = ""
 
-                                # Fetch full mail details with fast timeout so OTP is never delayed
-                                try:
-                                    full_mail = await asyncio.wait_for(get_single_mail(client, email, mid), timeout=1.5)
-                                except Exception:
-                                    full_mail = None
-                                if full_mail:
-                                    subject = full_mail.get("subject") or "(No Subject)"
-                                    sender = (
-                                        full_mail.get("sender_name")
-                                        or full_mail.get("sender_email")
-                                        or "Unknown"
+                                    # Universal multi-stage OTP detection across all services worldwide
+                                    otp = (
+                                        extract_otp_code(subject)
+                                        or extract_otp_code(body_raw, html_content=body_html)
+                                        or extract_otp_code(mail_item.get("preview", ""))
+                                        or extract_otp_code(f"{sender} {subject} {body_raw}", html_content=body_html)
                                     )
-                                    date_str = full_mail.get("received_at", "")
-                                    body_raw = full_mail.get("body_text") or strip_html_tags(
-                                        full_mail.get("body_html", "")
+
+                                    # Smart Service Name and Icon Detection for clean branding
+                                    service_name, service_icon = detect_service_info(sender, subject, body_raw)
+
+                                    if service_name and otp:
+                                        title_header = f"{service_icon} <b>{service_name} ভেরিফিকেশন কোড এসেছে!</b>"
+                                        code_title = f"{service_name} OTP"
+                                    elif otp:
+                                        title_header = "🔑 <b>ভেরিফিকেশন কোড (OTP) এসেছে!</b>"
+                                        code_title = "OTP / Code"
+                                    elif service_name:
+                                        title_header = f"{service_icon} <b>{service_name} থেকে নতুন মেইল এসেছে!</b>"
+                                        code_title = "Code"
+                                    else:
+                                        title_header = "📬 <b>নতুন ইমেইল এসেছে!</b>"
+                                        code_title = "OTP / Code"
+
+                                    otp_section = ""
+                                    if otp:
+                                        otp_section = (
+                                            f"━━━━━━━━━━━━━━━━━━━━━\n"
+                                            f"🔑 <b>{code_title}:</b> <code>{html.escape(str(otp))}</code>\n"
+                                            f"<i>(নিচের বাটনে ট্যাপ করলেই কোড কপি হবে)</i>\n"
+                                        )
+
+                                    body_snippet = (
+                                        body_raw[:600] if body_raw else ("(No content)" if full_mail else "(Loading preview... click Read Details)")
                                     )
-                                    body_html = full_mail.get("body_html", "")
-                                else:
-                                    # Fallback to mail_item data so email is never lost!
-                                    subject = mail_item.get("subject") or "(No Subject)"
-                                    sender = (
-                                        mail_item.get("sender_name")
-                                        or mail_item.get("sender_email")
-                                        or "Unknown"
-                                    )
-                                    date_str = mail_item.get("received_at", "")
-                                    body_raw = mail_item.get("preview", "")
-                                    body_html = ""
 
-                                # Universal multi-stage OTP detection across all services worldwide
-                                otp = (
-                                    extract_otp_code(subject)
-                                    or extract_otp_code(body_raw, html_content=body_html)
-                                    or extract_otp_code(mail_item.get("preview", ""))
-                                    or extract_otp_code(f"{sender} {subject} {body_raw}", html_content=body_html)
-                                )
+                                    username = email.split("@")[0]
+                                    web_url = make_web_url(username)
 
-                                # Smart Service Name and Icon Detection for clean branding
-                                service_name, service_icon = detect_service_info(sender, subject, body_raw)
+                                    sender_esc = html.escape(str(sender))
+                                    subject_esc = html.escape(str(subject))
+                                    email_esc = html.escape(str(email))
+                                    date_esc = html.escape(str(date_str))
+                                    body_esc = html.escape(str(body_snippet))
 
-                                if service_name and otp:
-                                    title_header = f"{service_icon} <b>{service_name} ভেরিফিকেশন কোড এসেছে!</b>"
-                                    code_title = f"{service_name} OTP"
-                                elif otp:
-                                    title_header = "🔑 <b>ভেরিফিকেশন কোড (OTP) এসেছে!</b>"
-                                    code_title = "OTP / Code"
-                                elif service_name:
-                                    title_header = f"{service_icon} <b>{service_name} থেকে নতুন মেইল এসেছে!</b>"
-                                    code_title = "Code"
-                                else:
-                                    title_header = "📬 <b>নতুন ইমেইল এসেছে!</b>"
-                                    code_title = "OTP / Code"
-
-                                otp_section = ""
-                                if otp:
-                                    otp_section = (
+                                    msg_text = (
+                                        f"{title_header}\n"
                                         f"━━━━━━━━━━━━━━━━━━━━━\n"
-                                        f"🔑 <b>{code_title}:</b> <code>{html.escape(str(otp))}</code>\n"
-                                        f"<i>(নিচের বাটনে ট্যাপ করলেই কোড কপি হবে)</i>\n"
+                                        f"📧 <b>To:</b> <code>{email_esc}</code>\n"
+                                        f"👤 <b>From:</b> <code>{sender_esc}</code>\n"
+                                        f"📝 <b>Subject:</b> <b>{subject_esc}</b>\n"
+                                        f"⏰ <b>Time:</b> {date_esc}\n"
+                                        f"{otp_section}"
+                                        f"━━━━━━━━━━━━━━━━━━━━━\n"
+                                        f"📄 <b>Message Preview:</b>\n\n"
+                                        f"{body_esc}\n"
+                                        f"━━━━━━━━━━━━━━━━━━━━━"
                                     )
 
-                                body_snippet = (
-                                    body_raw[:600] if body_raw else ("(No content)" if full_mail else "(Loading preview... click Read Details)")
-                                )
-
-                                username = email.split("@")[0]
-                                web_url = make_web_url(username)
-
-                                sender_esc = html.escape(str(sender))
-                                subject_esc = html.escape(str(subject))
-                                email_esc = html.escape(str(email))
-                                date_esc = html.escape(str(date_str))
-                                body_esc = html.escape(str(body_snippet))
-
-                                msg_text = (
-                                    f"{title_header}\n"
-                                    f"━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"📧 <b>To:</b> <code>{email_esc}</code>\n"
-                                    f"👤 <b>From:</b> <code>{sender_esc}</code>\n"
-                                    f"📝 <b>Subject:</b> <b>{subject_esc}</b>\n"
-                                    f"⏰ <b>Time:</b> {date_esc}\n"
-                                    f"{otp_section}"
-                                    f"━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"📄 <b>Message Preview:</b>\n\n"
-                                    f"{body_esc}\n"
-                                    f"━━━━━━━━━━━━━━━━━━━━━"
-                                )
-
-                                keyboard_rows = []
-                                if otp:
+                                    keyboard_rows = []
+                                    if otp:
+                                        keyboard_rows.append([
+                                            InlineKeyboardButton(
+                                                f"📋 {otp}",
+                                                copy_text=CopyTextButton(text=otp),
+                                                style="success",
+                                            )
+                                        ])
                                     keyboard_rows.append([
                                         InlineKeyboardButton(
-                                            f"📋 {otp}",
-                                            copy_text=CopyTextButton(text=otp),
-                                            style="success",
-                                        )
+                                            "📖 বিস্তারিত",
+                                            callback_data=f"read_mail:{mid}",
+                                            style="primary",
+                                        ),
+                                        InlineKeyboardButton("🌐 ওয়েবে দেখুন", url=web_url),
                                     ])
-                                keyboard_rows.append([
-                                    InlineKeyboardButton(
-                                        "📖 বিস্তারিত",
-                                        callback_data=f"read_mail:{mid}",
-                                        style="primary",
-                                    ),
-                                    InlineKeyboardButton("🌐 ওয়েবে দেখুন", url=web_url),
-                                ])
 
-                                keyboard = InlineKeyboardMarkup(keyboard_rows)
+                                    keyboard = InlineKeyboardMarkup(keyboard_rows)
 
-                                # Forward to each user listening to this email
-                                sent_any = False
-                                for uid in uids:
-                                    try:
-                                        await app.bot.send_message(
-                                            chat_id=uid,
-                                            text=msg_text,
-                                            reply_markup=keyboard,
-                                            parse_mode=ParseMode.HTML,
-                                            disable_web_page_preview=True,
-                                        )
-                                        sent_any = True
-                                    except Exception as send_err:
-                                        logger.warning(f"HTML send failed for user {uid}: {send_err}. Falling back to plain text...")
+                                    # Forward to each user listening to this email
+                                    sent_any = False
+                                    for uid in uids:
                                         try:
-                                            plain_msg = (
-                                                f"📬 নতুন ইমেইল এসেছে!\n"
-                                                f"━━━━━━━━━━━━━━━━━━━━━\n"
-                                                f"📧 To: {email}\n"
-                                                f"👤 From: {sender}\n"
-                                                f"📝 Subject: {subject}\n"
-                                                f"⏰ Time: {date_str}\n"
-                                            )
-                                            if otp:
-                                                plain_msg += f"━━━━━━━━━━━━━━━━━━━━━\n🔑 OTP / Code: {otp}\n"
-                                            plain_msg += (
-                                                f"━━━━━━━━━━━━━━━━━━━━━\n"
-                                                f"📄 Message Preview:\n\n"
-                                                f"{body_snippet}\n"
-                                                f"━━━━━━━━━━━━━━━━━━━━━"
-                                            )
                                             await app.bot.send_message(
                                                 chat_id=uid,
-                                                text=plain_msg,
+                                                text=msg_text,
                                                 reply_markup=keyboard,
+                                                parse_mode=ParseMode.HTML,
                                                 disable_web_page_preview=True,
                                             )
                                             sent_any = True
-                                        except Exception as plain_err:
-                                            logger.error(f"Error sending plain text mail to user {uid}: {plain_err}")
+                                        except Exception as send_err:
+                                            logger.warning(f"HTML send failed for user {uid}: {send_err}. Falling back to plain text...")
+                                            try:
+                                                plain_msg = (
+                                                    f"📬 নতুন ইমেইল এসেছে!\n"
+                                                    f"━━━━━━━━━━━━━━━━━━━━━\n"
+                                                    f"📧 To: {email}\n"
+                                                    f"👤 From: {sender}\n"
+                                                    f"📝 Subject: {subject}\n"
+                                                    f"⏰ Time: {date_str}\n"
+                                                )
+                                                if otp:
+                                                    plain_msg += f"━━━━━━━━━━━━━━━━━━━━━\n🔑 OTP / Code: {otp}\n"
+                                                plain_msg += (
+                                                    f"━━━━━━━━━━━━━━━━━━━━━\n"
+                                                    f"📄 Message Preview:\n\n"
+                                                    f"{body_snippet}\n"
+                                                    f"━━━━━━━━━━━━━━━━━━━━━"
+                                                )
+                                                await app.bot.send_message(
+                                                    chat_id=uid,
+                                                    text=plain_msg,
+                                                    reply_markup=keyboard,
+                                                    disable_web_page_preview=True,
+                                                )
+                                                sent_any = True
+                                            except Exception as plain_err:
+                                                logger.error(f"Error sending plain text mail to user {uid}: {plain_err}")
 
-                                # Mark as seen with extracted OTP for persistence
-                                if sent_any:
-                                    await mark_message_seen(email, mid, otp=otp)
-                                    for uid in uids:
-                                        await log_user_message(uid, email, mid, has_otp=(1 if otp else 0))
+                                    # Mark as seen with extracted OTP for persistence
+                                    if sent_any:
+                                        await mark_message_seen(email, mid, otp=otp)
+                                        for uid in uids:
+                                            await log_user_message(uid, email, mid, has_otp=(1 if otp else 0))
 
-                        except Exception as email_err:
-                            logger.error(f"Error polling email {email}: {email_err}")
+                            except Exception as email_err:
+                                logger.error(f"Error polling email {email}: {email_err}")
 
-                tasks = [process_user_mailbox(em, us) for em, us in email_to_users.items()]
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    tasks = [process_user_mailbox(em, us) for em, us in email_to_users.items()]
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
 
-            except Exception as e:
-                logger.error(f"Error in background_inbox_poller loop: {e}")
+                except Exception as e:
+                    logger.error(f"Error in background_inbox_poller loop: {e}")
 
-            await asyncio.sleep(POLL_INTERVAL)
+                await asyncio.sleep(POLL_INTERVAL)
+        finally:
+            sync_task.cancel()
 
 async def poller_supervisor(app: Application):
     """Supervises the inbox poller so it automatically recovers from any unexpected errors"""

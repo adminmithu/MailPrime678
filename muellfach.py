@@ -1,5 +1,6 @@
 import re
 import html
+import logging
 from datetime import datetime
 import httpx
 from config import (
@@ -9,6 +10,14 @@ from config import (
     MUELLFACH_SYNC_URL,
     MUELLFACH_API_URL,
 )
+
+logger = logging.getLogger("MuellfachAPI")
+
+# Live diagnostics for Admin Panel
+LAST_API_STATUS = {
+    "sync": "Not run yet",
+    "list": "Not run yet",
+}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
@@ -102,8 +111,8 @@ def _normalize_mail_detail(item: dict) -> dict:
         "raw": item,
     }
 
-async def sync_mailbox(client: httpx.AsyncClient):
-    """Triggers IMAP fetch on muellfach.de server"""
+async def sync_mailbox_with_status(client: httpx.AsyncClient) -> tuple[bool, str]:
+    """Triggers IMAP fetch on muellfach.de server and returns (ok, reason)"""
     try:
         resp = await client.get(
             f"{MUELLFACH_BASE_URL}/ajax.php",
@@ -112,10 +121,27 @@ async def sync_mailbox(client: httpx.AsyncClient):
             timeout=4.0,
         )
         if resp.status_code == 200:
-            return True
-    except Exception:
-        pass
-    return False
+            data = resp.json()
+            reason = data.get("reason", "")
+            ran = data.get("ran", False)
+            if reason == "limit":
+                LAST_API_STATUS["sync"] = "Rate Limited (reason: limit)"
+                logger.warning("Muellfach sync hit rate limit (reason: limit)")
+                return False, "limit"
+            LAST_API_STATUS["sync"] = f"OK (ran={ran}, stored={data.get('stored', 0)})"
+            return True, reason
+        LAST_API_STATUS["sync"] = f"HTTP {resp.status_code}"
+        logger.warning(f"Muellfach sync returned HTTP {resp.status_code}")
+        return False, f"http_{resp.status_code}"
+    except Exception as e:
+        LAST_API_STATUS["sync"] = f"Error: {type(e).__name__}"
+        logger.warning(f"Muellfach sync error: {e}")
+        return False, "error"
+
+async def sync_mailbox(client: httpx.AsyncClient):
+    """Triggers IMAP fetch on muellfach.de server"""
+    ok, _ = await sync_mailbox_with_status(client)
+    return ok
 
 async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
     """Fetches list of received emails for a given address via fast direct ajax endpoint"""
@@ -130,9 +156,15 @@ async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
             data = resp.json()
             if data.get("ok") is True or data.get("status") == "ok":
                 raw_mails = data.get("mails", [])
+                LAST_API_STATUS["list"] = f"OK ({len(raw_mails)} mails)"
                 return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
-    except Exception:
-        pass
+            LAST_API_STATUS["list"] = f"API error: {data.get('error') or data.get('message')}"
+        else:
+            LAST_API_STATUS["list"] = f"HTTP {resp.status_code}"
+            logger.warning(f"Muellfach list for {email} returned HTTP {resp.status_code}")
+    except Exception as e:
+        LAST_API_STATUS["list"] = f"Error: {type(e).__name__}"
+        logger.warning(f"Muellfach list error for {email}: {e}")
     return []
 
 async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
@@ -148,8 +180,10 @@ async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
             data = resp.json()
             if (data.get("ok") is True or data.get("status") == "ok") and data.get("mail"):
                 return _normalize_mail_detail(data["mail"])
-    except Exception:
-        pass
+        else:
+            logger.warning(f"Muellfach mail {mail_id} returned HTTP {resp.status_code}")
+    except Exception as e:
+        logger.warning(f"Muellfach mail {mail_id} error: {e}")
     return None
 
 def strip_html_tags(html_content: str) -> str:
