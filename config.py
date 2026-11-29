@@ -19,7 +19,7 @@ MUELLFACH_API_URL = MUELLFACH_AJAX_URL
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "mailfuetch.db"))
 
 # Polling Interval (in seconds - optimized for real-time OTP forwarding)
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2.0"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.5"))
 
 # Email Retention Days (10 days as requested)
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "10"))

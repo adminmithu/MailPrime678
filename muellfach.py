@@ -1,5 +1,7 @@
 import re
 import html
+import time
+import asyncio
 import logging
 from datetime import datetime
 import httpx
@@ -111,44 +113,78 @@ def _normalize_mail_detail(item: dict) -> dict:
         "raw": item,
     }
 
+_SYNC_LOCK = asyncio.Lock()
+_LAST_SYNC_TS = 0.0
+_RATE_LIMIT_UNTIL = 0.0
+
+
+def is_rate_limited() -> float:
+    """Returns remaining cooldown seconds if rate-limited, else 0.0."""
+    rem = _RATE_LIMIT_UNTIL - time.monotonic()
+    return rem if rem > 0 else 0.0
+
+
 async def sync_mailbox_with_status(client: httpx.AsyncClient) -> tuple[bool, str]:
-    """Triggers IMAP fetch on muellfach.de server and returns (ok, reason)"""
-    try:
-        resp = await client.get(
-            f"{MUELLFACH_BASE_URL}/ajax.php",
-            params={"action": "sync"},
-            headers=HEADERS,
-            timeout=4.0,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            reason = data.get("reason", "")
-            ran = data.get("ran", False)
-            if reason == "limit":
-                LAST_API_STATUS["sync"] = "Rate Limited (reason: limit)"
-                logger.warning("Muellfach sync hit rate limit (reason: limit)")
-                return False, "limit"
-            LAST_API_STATUS["sync"] = f"OK (ran={ran}, stored={data.get('stored', 0)})"
-            return True, reason
-        LAST_API_STATUS["sync"] = f"HTTP {resp.status_code}"
-        logger.warning(f"Muellfach sync returned HTTP {resp.status_code}")
-        return False, f"http_{resp.status_code}"
-    except Exception as e:
-        LAST_API_STATUS["sync"] = f"Error: {type(e).__name__}"
-        logger.warning(f"Muellfach sync error: {e}")
-        return False, "error"
+    """Triggers IMAP fetch on muellfach.de server with global lock & rate-limit shield"""
+    global _LAST_SYNC_TS, _RATE_LIMIT_UNTIL
+
+    if is_rate_limited() > 0:
+        return False, "limit"
+
+    async with _SYNC_LOCK:
+        now = time.monotonic()
+        if now - _LAST_SYNC_TS < 4.5:
+            return True, "cooldown"
+        if is_rate_limited() > 0:
+            return False, "limit"
+
+        try:
+            resp = await client.get(
+                f"{MUELLFACH_BASE_URL}/ajax.php",
+                params={"action": "sync"},
+                headers=HEADERS,
+                timeout=4.0,
+            )
+            _LAST_SYNC_TS = time.monotonic()
+            if resp.status_code == 200:
+                data = resp.json()
+                reason = data.get("reason", "")
+                ran = data.get("ran", False)
+                if reason == "limit":
+                    _RATE_LIMIT_UNTIL = time.monotonic() + 15.0
+                    LAST_API_STATUS["sync"] = "Rate Limited (15s cooldown)"
+                    logger.warning("Muellfach sync hit rate limit (reason: limit) - cooling down 15s")
+                    return False, "limit"
+                LAST_API_STATUS["sync"] = f"OK (ran={ran}, stored={data.get('stored', 0)})"
+                return True, reason
+            if resp.status_code == 429:
+                retry_after = float(resp.headers.get("Retry-After", "15") or 15)
+                _RATE_LIMIT_UNTIL = time.monotonic() + min(retry_after, 60.0)
+                LAST_API_STATUS["sync"] = f"HTTP 429 (cooldown {int(retry_after)}s)"
+                logger.warning(f"Muellfach sync returned HTTP 429, cooling down {retry_after}s")
+                return False, "http_429"
+            LAST_API_STATUS["sync"] = f"HTTP {resp.status_code}"
+            logger.warning(f"Muellfach sync returned HTTP {resp.status_code}")
+            return False, f"http_{resp.status_code}"
+        except Exception as e:
+            LAST_API_STATUS["sync"] = f"Error: {type(e).__name__}"
+            logger.warning(f"Muellfach sync error: {e}")
+            return False, "error"
 
 async def sync_mailbox(client: httpx.AsyncClient):
     """Triggers IMAP fetch on muellfach.de server"""
     ok, _ = await sync_mailbox_with_status(client)
     return ok
 
-async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
+async def get_mailbox_messages(client: httpx.AsyncClient, email: str, since: int = 0):
     """Fetches list of received emails for a given address via fast direct ajax endpoint"""
+    global _RATE_LIMIT_UNTIL
+    if is_rate_limited() > 0:
+        return []
     try:
         resp = await client.get(
             f"{MUELLFACH_BASE_URL}/ajax.php",
-            params={"action": "list", "address": email, "since": 0},
+            params={"action": "list", "address": email, "since": since},
             headers=HEADERS,
             timeout=4.0,
         )
@@ -159,6 +195,11 @@ async def get_mailbox_messages(client: httpx.AsyncClient, email: str):
                 LAST_API_STATUS["list"] = f"OK ({len(raw_mails)} mails)"
                 return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
             LAST_API_STATUS["list"] = f"API error: {data.get('error') or data.get('message')}"
+        elif resp.status_code == 429:
+            retry_after = float(resp.headers.get("Retry-After", "15") or 15)
+            _RATE_LIMIT_UNTIL = time.monotonic() + min(retry_after, 60.0)
+            LAST_API_STATUS["list"] = f"HTTP 429 (cooldown {int(retry_after)}s)"
+            logger.warning(f"Muellfach list returned HTTP 429, cooling down {retry_after}s")
         else:
             LAST_API_STATUS["list"] = f"HTTP {resp.status_code}"
             logger.warning(f"Muellfach list for {email} returned HTTP {resp.status_code}")

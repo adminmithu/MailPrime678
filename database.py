@@ -201,6 +201,16 @@ async def is_message_seen(email: str, message_id: int) -> bool:
         ) as cursor:
             return (await cursor.fetchone()) is not None
 
+async def get_last_seen_id(email: str) -> int:
+    """Returns highest seen message_id for an email so polling only fetches newer messages"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT COALESCE(MAX(message_id), 0) FROM seen_messages WHERE email = ?",
+            (email,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return int(row[0]) if row and row[0] else 0
+
 async def mark_message_seen(email: str, message_id: int, otp: str = None):
     try:
         async with aiosqlite.connect(DB_PATH) as db:
