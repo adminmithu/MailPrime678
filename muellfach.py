@@ -21,17 +21,6 @@ LAST_API_STATUS = {
     "list": "Not run yet",
 }
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/javascript, */*; q=0.01",
-    "X-Requested-With": "muellfach",
-    "Referer": "https://www.muellfach.de/",
-}
-
-HEADERS_V1 = {
-    "User-Agent": "MailPrimeBot/1.0",
-    "Accept": "application/json",
-}
 
 def format_received_date(val) -> str:
     """Safely converts unix timestamp or string to human-readable date"""
@@ -113,119 +102,289 @@ def _normalize_mail_detail(item: dict) -> dict:
         "raw": item,
     }
 
-_SYNC_LOCK = asyncio.Lock()
-_LAST_SYNC_TS = 0.0
-_RATE_LIMIT_UNTIL = 0.0
+# ────────────────────────────────────────────────────────────────
+# Official Müllfach API v1 client — stays INSIDE the published limits
+# (https://www.muellfach.de/api-doku):
+#   60 requests/hour per IP, 300/day per IP, 10 different inboxes/day per IP,
+#   30 checks per inbox per hour (total). New mail is fetched by Müllfach
+#   about once per minute, so checking an inbox more often than ~30s is useless.
+# ────────────────────────────────────────────────────────────────
+
+API_HEADERS = {
+    "User-Agent": "MailPrimeBot/2.0 (Telegram temp-mail bot)",
+    "Accept": "application/json",
+}
+
+HOURLY_LIMIT = 60
+DAILY_LIMIT = 300
+INBOXES_PER_DAY = 10
+PER_INBOX_HOURLY = 30
+
+RESERVE_FOR_MANUAL = 8         # keep a few requests for button presses (Refresh / Read)
+PER_INBOX_SOFT_CAP = 24        # stay below the 30/hour per-inbox limit
+INBOX_CACHE_SEC = 25.0         # same inbox is never asked twice within 25s
+HOT_WINDOW_SEC = 10 * 60       # auto-check an inbox for 10 min after the user used it
+AUTO_INTERVAL_SEC = 30.0       # auto-check each waiting inbox every 30s
+
+
+class _Budget:
+    """Local mirror of Müllfach's limits + whatever the server tells us in headers."""
+
+    def __init__(self):
+        self.req_times: list[float] = []            # all requests (rolling 24h)
+        self.inbox_times: dict[str, list[float]] = {}
+        self.inbox_first_seen: dict[str, float] = {}  # rolling 24h distinct inboxes
+        self.server_remaining: int | None = None
+        self.server_reset: float = 0.0              # unix time
+        self.paused_until: float = 0.0              # monotonic, after a 429
+
+    def _prune(self):
+        now = time.time()
+        self.req_times = [t for t in self.req_times if now - t < 86400]
+        for k in list(self.inbox_times):
+            self.inbox_times[k] = [t for t in self.inbox_times[k] if now - t < 3600]
+            if not self.inbox_times[k]:
+                del self.inbox_times[k]
+        for k in list(self.inbox_first_seen):
+            if now - self.inbox_first_seen[k] >= 86400:
+                del self.inbox_first_seen[k]
+
+    def used_last_hour(self) -> int:
+        now = time.time()
+        return sum(1 for t in self.req_times if now - t < 3600)
+
+    def hourly_remaining(self) -> int:
+        self._prune()
+        local = HOURLY_LIMIT - self.used_last_hour()
+        if self.server_remaining is not None and time.time() < self.server_reset:
+            return min(local, self.server_remaining)
+        return local
+
+    def daily_remaining(self) -> int:
+        self._prune()
+        return DAILY_LIMIT - len(self.req_times)
+
+    def inboxes_left_today(self) -> int:
+        self._prune()
+        return INBOXES_PER_DAY - len(self.inbox_first_seen)
+
+    def wait_seconds(self) -> float:
+        """How long until we may send anything at all (0 = now)."""
+        rem = self.paused_until - time.monotonic()
+        if rem > 0:
+            return rem
+        if self.hourly_remaining() <= 0:
+            if self.server_reset > time.time():
+                return self.server_reset - time.time() + 1
+            oldest = min((t for t in self.req_times if time.time() - t < 3600), default=time.time())
+            return max(1.0, 3600 - (time.time() - oldest))
+        if self.daily_remaining() <= 0:
+            oldest = min(self.req_times, default=time.time())
+            return max(60.0, 86400 - (time.time() - oldest))
+        return 0.0
+
+    def can_spend(self, email: str | None, manual: bool) -> tuple[bool, str]:
+        if self.wait_seconds() > 0:
+            return False, "limit"
+        reserve = 0 if manual else RESERVE_FOR_MANUAL
+        if self.hourly_remaining() <= reserve:
+            return False, "hour_budget"
+        if self.daily_remaining() <= reserve:
+            return False, "day_budget"
+        if email:
+            email = email.lower()
+            if email not in self.inbox_first_seen and self.inboxes_left_today() <= 0:
+                return False, "inbox_quota"
+            if len(self.inbox_times.get(email, [])) >= (PER_INBOX_HOURLY - 2 if manual else PER_INBOX_SOFT_CAP):
+                return False, "inbox_budget"
+        return True, ""
+
+    def record(self, email: str | None):
+        now = time.time()
+        self.req_times.append(now)
+        if email:
+            email = email.lower()
+            self.inbox_times.setdefault(email, []).append(now)
+            self.inbox_first_seen.setdefault(email, now)
+
+    def read_headers(self, resp: httpx.Response):
+        try:
+            rem = resp.headers.get("X-RateLimit-Remaining")
+            reset = resp.headers.get("X-RateLimit-Reset")
+            if rem is not None:
+                self.server_remaining = int(rem)
+            if reset is not None:
+                self.server_reset = float(reset)
+        except Exception:
+            pass
+
+    def on_429(self, resp: httpx.Response):
+        try:
+            retry_after = float(resp.headers.get("Retry-After", "60") or 60)
+        except Exception:
+            retry_after = 60.0
+        self.paused_until = time.monotonic() + max(5.0, retry_after)
+        self.server_remaining = 0
+        return retry_after
+
+
+BUDGET = _Budget()
+_API_LOCK = asyncio.Lock()
+_INBOX_CACHE: dict[str, tuple[float, list]] = {}   # email -> (monotonic ts, normalized mails)
+_HOT: dict[str, float] = {}                         # email -> monotonic expiry
+_NEXT_AUTO: dict[str, float] = {}                   # email -> monotonic time of next auto check
+
+
+def mark_hot(email: str, seconds: float = HOT_WINDOW_SEC):
+    """Call when a user creates / opens / switches to an inbox: it gets auto-checked for 10 min."""
+    if not email:
+        return
+    email = email.lower()
+    _HOT[email] = max(_HOT.get(email, 0.0), time.monotonic() + seconds)
+    _NEXT_AUTO.setdefault(email, 0.0)
+
+
+def is_hot(email: str) -> bool:
+    exp = _HOT.get((email or "").lower())
+    if exp is None:
+        return False
+    if exp < time.monotonic():
+        _HOT.pop(email.lower(), None)
+        _NEXT_AUTO.pop(email.lower(), None)
+        return False
+    return True
+
+
+def hot_remaining_sec(email: str) -> int:
+    exp = _HOT.get((email or "").lower(), 0.0)
+    return max(0, int(exp - time.monotonic()))
+
+
+def due_for_auto_check(email: str) -> bool:
+    return time.monotonic() >= _NEXT_AUTO.get((email or "").lower(), 0.0)
+
+
+def schedule_next_auto(email: str, delay: float = AUTO_INTERVAL_SEC):
+    _NEXT_AUTO[(email or "").lower()] = time.monotonic() + delay
 
 
 def is_rate_limited() -> float:
-    """Returns remaining cooldown seconds if rate-limited, else 0.0."""
-    rem = _RATE_LIMIT_UNTIL - time.monotonic()
-    return rem if rem > 0 else 0.0
+    """Seconds until any request is allowed again (0.0 = allowed now)."""
+    return BUDGET.wait_seconds()
+
+
+def seconds_until_auto_ok() -> float:
+    """Rough wait until the auto-checker may spend a request again."""
+    w = BUDGET.wait_seconds()
+    if w > 0:
+        return w
+    need = RESERVE_FOR_MANUAL + 1 - BUDGET.hourly_remaining()
+    if need <= 0:
+        return 0.0
+    now = time.time()
+    last_hour = sorted(t for t in BUDGET.req_times if now - t < 3600)
+    if len(last_hour) >= need:
+        return max(1.0, 3600 - (now - last_hour[need - 1]))
+    return 60.0
+
+
+def budget_summary() -> str:
+    return (
+        f"hour {max(0, BUDGET.hourly_remaining())}/{HOURLY_LIMIT}, "
+        f"day {max(0, BUDGET.daily_remaining())}/{DAILY_LIMIT}, "
+        f"inboxes {max(0, BUDGET.inboxes_left_today())}/{INBOXES_PER_DAY}, "
+        f"waiting inboxes {sum(1 for e in list(_HOT) if is_hot(e))}"
+    )
+
+
+LAST_LIMIT_REASON: dict[str, str] = {}   # email -> last reason a check was skipped
+
+
+async def _api_get(client: httpx.AsyncClient, path: str, params: dict | None,
+                   email: str | None, manual: bool, status_key: str):
+    """Single gate for every Müllfach request. Returns parsed JSON or None."""
+    async with _API_LOCK:
+        ok, reason = BUDGET.can_spend(email, manual)
+        if not ok:
+            LAST_API_STATUS[status_key] = f"Skipped ({reason}) · {budget_summary()}"
+            if email:
+                LAST_LIMIT_REASON[email.lower()] = reason
+            return None
+        BUDGET.record(email)
+    try:
+        resp = await client.get(f"{MUELLFACH_API_V1_URL}{path}", params=params,
+                                headers=API_HEADERS, timeout=8.0)
+    except Exception as e:
+        LAST_API_STATUS[status_key] = f"Error: {type(e).__name__}"
+        logger.warning(f"Müllfach API {path} error: {e}")
+        return None
+    BUDGET.read_headers(resp)
+    if resp.status_code == 429:
+        ra = BUDGET.on_429(resp)
+        LAST_API_STATUS[status_key] = f"HTTP 429 – pausing {int(ra)}s (Müllfach limit)"
+        logger.warning(f"Müllfach API 429 on {path}, pausing {ra}s as requested")
+        if email:
+            LAST_LIMIT_REASON[email.lower()] = "limit"
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        LAST_API_STATUS[status_key] = f"HTTP {resp.status_code} (bad JSON)"
+        return None
+    if resp.status_code != 200 or not data.get("ok"):
+        LAST_API_STATUS[status_key] = f"HTTP {resp.status_code}: {data.get('error') or data.get('message')}"
+        return None
+    if email:
+        LAST_LIMIT_REASON.pop(email.lower(), None)
+    return data
 
 
 async def sync_mailbox_with_status(client: httpx.AsyncClient) -> tuple[bool, str]:
-    """Triggers IMAP fetch on muellfach.de server with global lock & rate-limit shield"""
-    global _LAST_SYNC_TS, _RATE_LIMIT_UNTIL
+    """Kept for compatibility. The official API has no sync call: Müllfach fetches
+    new mail by itself about once per minute, so this does nothing and costs nothing."""
+    LAST_API_STATUS["sync"] = "Auto (Müllfach fetches mail ~1×/min) · " + budget_summary()
+    return True, "auto"
 
-    if is_rate_limited() > 0:
-        return False, "limit"
-
-    async with _SYNC_LOCK:
-        now = time.monotonic()
-        if now - _LAST_SYNC_TS < 4.5:
-            return True, "cooldown"
-        if is_rate_limited() > 0:
-            return False, "limit"
-
-        try:
-            resp = await client.get(
-                f"{MUELLFACH_BASE_URL}/ajax.php",
-                params={"action": "sync"},
-                headers=HEADERS,
-                timeout=4.0,
-            )
-            _LAST_SYNC_TS = time.monotonic()
-            if resp.status_code == 200:
-                data = resp.json()
-                reason = data.get("reason", "")
-                ran = data.get("ran", False)
-                if reason == "limit":
-                    _RATE_LIMIT_UNTIL = time.monotonic() + 15.0
-                    LAST_API_STATUS["sync"] = "Rate Limited (15s cooldown)"
-                    logger.warning("Muellfach sync hit rate limit (reason: limit) - cooling down 15s")
-                    return False, "limit"
-                LAST_API_STATUS["sync"] = f"OK (ran={ran}, stored={data.get('stored', 0)})"
-                return True, reason
-            if resp.status_code == 429:
-                retry_after = float(resp.headers.get("Retry-After", "15") or 15)
-                _RATE_LIMIT_UNTIL = time.monotonic() + min(retry_after, 60.0)
-                LAST_API_STATUS["sync"] = f"HTTP 429 (cooldown {int(retry_after)}s)"
-                logger.warning(f"Muellfach sync returned HTTP 429, cooling down {retry_after}s")
-                return False, "http_429"
-            LAST_API_STATUS["sync"] = f"HTTP {resp.status_code}"
-            logger.warning(f"Muellfach sync returned HTTP {resp.status_code}")
-            return False, f"http_{resp.status_code}"
-        except Exception as e:
-            LAST_API_STATUS["sync"] = f"Error: {type(e).__name__}"
-            logger.warning(f"Muellfach sync error: {e}")
-            return False, "error"
 
 async def sync_mailbox(client: httpx.AsyncClient):
-    """Triggers IMAP fetch on muellfach.de server"""
     ok, _ = await sync_mailbox_with_status(client)
     return ok
 
-async def get_mailbox_messages(client: httpx.AsyncClient, email: str, since: int = 0):
-    """Fetches list of received emails for a given address via fast direct ajax endpoint"""
-    global _RATE_LIMIT_UNTIL
-    if is_rate_limited() > 0:
-        return []
-    try:
-        resp = await client.get(
-            f"{MUELLFACH_BASE_URL}/ajax.php",
-            params={"action": "list", "address": email, "since": since},
-            headers=HEADERS,
-            timeout=4.0,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("ok") is True or data.get("status") == "ok":
-                raw_mails = data.get("mails", [])
-                LAST_API_STATUS["list"] = f"OK ({len(raw_mails)} mails)"
-                return [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
-            LAST_API_STATUS["list"] = f"API error: {data.get('error') or data.get('message')}"
-        elif resp.status_code == 429:
-            retry_after = float(resp.headers.get("Retry-After", "15") or 15)
-            _RATE_LIMIT_UNTIL = time.monotonic() + min(retry_after, 60.0)
-            LAST_API_STATUS["list"] = f"HTTP 429 (cooldown {int(retry_after)}s)"
-            logger.warning(f"Muellfach list returned HTTP 429, cooling down {retry_after}s")
-        else:
-            LAST_API_STATUS["list"] = f"HTTP {resp.status_code}"
-            logger.warning(f"Muellfach list for {email} returned HTTP {resp.status_code}")
-    except Exception as e:
-        LAST_API_STATUS["list"] = f"Error: {type(e).__name__}"
-        logger.warning(f"Muellfach list error for {email}: {e}")
-    return []
 
-async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int):
-    """Fetches full content of an email by id via fast direct ajax endpoint"""
-    try:
-        resp = await client.get(
-            f"{MUELLFACH_BASE_URL}/ajax.php",
-            params={"action": "mail", "id": mail_id, "address": email},
-            headers=HEADERS,
-            timeout=3.5,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            if (data.get("ok") is True or data.get("status") == "ok") and data.get("mail"):
-                return _normalize_mail_detail(data["mail"])
-        else:
-            logger.warning(f"Muellfach mail {mail_id} returned HTTP {resp.status_code}")
-    except Exception as e:
-        logger.warning(f"Muellfach mail {mail_id} error: {e}")
-    return None
+async def get_mailbox_messages(client: httpx.AsyncClient, email: str, since: int = 0,
+                               manual: bool = True):
+    """Lists mails of an inbox (newest first). Uses a 25s cache per inbox so button
+    spam or the auto-checker never asks Müllfach for the same inbox too often."""
+    key = (email or "").lower()
+    cached = _INBOX_CACHE.get(key)
+    if cached and time.monotonic() - cached[0] < INBOX_CACHE_SEC:
+        return [m for m in cached[1] if (m.get("id") or 0) > since]
+
+    data = await _api_get(client, f"/inbox/{email}", {"limit": 25}, email, manual, "list")
+    if data is None:
+        if cached:
+            return [m for m in cached[1] if (m.get("id") or 0) > since]
+        return []
+    raw_mails = data.get("mails", []) or []
+    mails = [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
+    _INBOX_CACHE[key] = (time.monotonic(), mails)
+    LAST_API_STATUS["list"] = f"OK ({len(mails)} mails) · {budget_summary()}"
+    return [m for m in mails if (m.get("id") or 0) > since]
+
+
+async def get_single_mail(client: httpx.AsyncClient, email: str, mail_id: int, manual: bool = True):
+    """Full mail. Müllfach already returns detected codes/links in mail['actions']."""
+    data = await _api_get(client, f"/inbox/{email}/{mail_id}", None, email, manual, "mail")
+    if not data or not data.get("mail"):
+        return None
+    d = _normalize_mail_detail(data["mail"])
+    actions = data["mail"].get("actions") or {}
+    codes = actions.get("codes") or []
+    d["api_code"] = str(codes[0]) if codes else None
+    links = actions.get("links") or []
+    d["api_links"] = [l.get("url") for l in links if isinstance(l, dict) and l.get("url")]
+    return d
+
 
 def strip_html_tags(html_content: str) -> str:
     """Removes script, style and HTML tags, preserves links, and unescapes entities"""

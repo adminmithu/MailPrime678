@@ -102,6 +102,13 @@ from muellfach import (
     get_mailbox_messages,
     get_single_mail,
     is_rate_limited,
+    mark_hot,
+    is_hot,
+    due_for_auto_check,
+    schedule_next_auto,
+    budget_summary,
+    seconds_until_auto_ok,
+    LAST_LIMIT_REASON,
     strip_html_tags,
     sync_mailbox,
     sync_mailbox_with_status,
@@ -283,13 +290,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✨ <b>স্বাগতম {html.escape(user.first_name)}! MailFuetch Pro-তে আপনাকে স্বাগতম।</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"🚀 <b>হাই-স্পিড ইনস্ট্যান্ট ডিসপোজেবল ইমেইল প্ল্যাটফর্ম</b>\n"
-        f"কোনো রেজিস্ট্রেশন ছাড়াই আনলিমিটেড <b>@muellfach.de</b> টেম্পোরারি ইমেইল তৈরি করুন এবং রিয়েল-টাইমে সমস্ত ওটিপি ও মেসেজ গ্রহণ করুন!\n\n"
+        f"কোনো রেজিস্ট্রেশন ছাড়াই <b>@muellfach.de</b> টেম্পোরারি ইমেইল তৈরি করুন এবং ওটিপি ও মেসেজ অটোমেটিক গ্রহণ করুন!\n\n"
         f"💎 <b>বটের এক্সক্লুসিভ ফিচারসমূহ:</b>\n"
         f"• ⚡ <b>১-ক্লিক ইনস্ট্যান্ট মেইল:</b> কোনো ঝামেলা ছাড়াই মানুষের মতো বাস্তবধর্মী সুন্দর নামে মেইল তৈরি।\n"
         f"• 🔑 <b>Login Acc:</b> যেকোনো পূর্বের ইউজারনেম বা মেইল দিয়ে লগইন করে ইনবক্স ব্যবহার।\n"
         f"• 📋 <b>ওয়ান-ট্যাপ কপি:</b> ইমেইল এড্রেস ও ওটিপি এক ক্লিকেই সরাসরি ক্লিপবোর্ডে কপি করুন।\n"
         f"• 📸 <b>ইনস্টাগ্রাম ও অন্যান্য অ্যাপ সাপোর্ট:</b> Instagram, Discord, Facebook, Telegram ও যেকোনো সার্ভিসের ওটিপি নিখুঁতভাবে রিসিভ হবে।\n"
-        f"• ⚡ <b>রিয়েল-টাইম অটো-ফরওয়ার্ড:</b> নতুন মেসেজ আসার ১ সেকেন্ডের মধ্যেই সরাসরি আপনার চ্যাটে চলে আসবে!\n"
+        f"• ⚡ <b>অটো-ফরওয়ার্ড:</b> মেইল তৈরি/ওপেন করার পর ১০ মিনিট বট নিজেই ইনবক্স চেক করে, মেসেজ সাধারণত ~১ মিনিটের মধ্যে চ্যাটে চলে আসে।\n"
         f"• 📁 <b>১০ দিনের লাইভ হিস্ট্রি:</b> তৈরি করা যেকোনো মেইল বিগত ১০ দিন পর্যন্ত সংরক্ষণ থাকে এবং ১ ক্লিকে সক্রিয় করা যায়।\n"
         f"• 🔒 <b>১০০% নিরাপদ ও স্প্যামমুক্ত:</b> আপনার আসল ব্যক্তিগত ইমেইলকে সুরক্ষিত রাখুন।\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -319,9 +326,8 @@ async def create_mail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     # Save to database (replaces active email and adds to 10-day history)
     await save_email(user_id, email_address, username)
 
-    # Trigger initial sync for this mailbox
-    async with httpx.AsyncClient() as client:
-        await sync_mailbox(client)
+    # Auto-check this new inbox for the next 10 minutes (official API, inside Müllfach limits)
+    mark_hot(email_address)
 
     success_msg = (
         f"🎉 <b>আপনার নতুন ইমেইল তৈরি হয়েছে!</b>\n"
@@ -331,7 +337,7 @@ async def create_mail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"🌐 <b>Web Link:</b> <a href=\"{web_url}\">Müllfach Web Postfach</a>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"⏳ <b>মেয়াদ:</b> এই মেইলটি আগামী <b>১০ দিন</b> আপনার <code>📁 Saved Mails</code> এ থাকবে।\n"
-        f"⚡ <b>রিয়েল-টাইম অটো ইনবক্স:</b> সক্রিয় আছে! কোনো ওটিপি বা মেসেজ আসলেই ২-৩ সেকেন্ডে সরাসরি এখানে চলে আসবে।"
+        f"⚡ <b>অটো ইনবক্স:</b> সক্রিয় আছে! আগামী ১০ মিনিট বট নিজেই চেক করবে, ওটিপি বা মেসেজ সাধারণত ~১ মিনিটের মধ্যে এখানে চলে আসবে।"
     )
     
     keyboard = InlineKeyboardMarkup([
@@ -411,10 +417,10 @@ async def login_acc_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Save to user's database and set as active email
     await save_email(user_id, email_address, username)
+    mark_hot(email_address)
 
-    # Trigger IMAP sync and fetch existing messages
+    # Fetch existing messages
     async with httpx.AsyncClient() as client:
-        await sync_mailbox(client)
         mails = await get_mailbox_messages(client, email_address)
 
     inbox_summary = ""
@@ -522,12 +528,12 @@ async def switch_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     new_active_email = email_record["email"]
     username = email_record["username"]
     await set_active_email(user_id, new_active_email)
+    mark_hot(new_active_email)
     
     web_url = make_web_url(username)
     
     # Fetch inbox for this switched email
     async with httpx.AsyncClient() as client:
-        await sync_mailbox(client)
         mails = await get_mailbox_messages(client, new_active_email)
 
     inbox_preview = ""
@@ -589,7 +595,7 @@ async def current_inbox_handler(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     async with httpx.AsyncClient() as client:
-        await sync_mailbox(client)
+        mark_hot(active_email)
         mails = await get_mailbox_messages(client, active_email)
         if mails:
             await forward_mails_to_users(context.bot, client, active_email, [user_id], mails=mails)
@@ -686,7 +692,7 @@ async def check_active_inbox_callback(update: Update, context: ContextTypes.DEFA
     web_url = make_web_url(username)
 
     async with httpx.AsyncClient() as client:
-        await sync_mailbox(client)
+        mark_hot(active_email)
         mails = await get_mailbox_messages(client, active_email)
         if mails:
             await forward_mails_to_users(context.bot, client, active_email, [user_id], mails=mails)
@@ -975,7 +981,7 @@ async def about_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✨ <b>ওয়েবসাইটের মূল সুবিধাসমূহ:</b>\n"
         f"• <b>১০০% ফ্রি ও কোনো পাসওয়ার্ড ছাড়াই:</b> কোনো প্রকার রেজিস্ট্রেশন বা ক্রেডিট কার্ড ছাড়াই তাৎক্ষণিক ইনবক্স অ্যাক্সেস।\n"
         f"• <b>৩০ দিনের দীর্ঘস্থায়ী মেয়াদ:</b> অন্যান্য টেম্পোরারি মেইল সাইট যেখানে ১০-১৫ মিনিটে ইনবক্স মুছে দেয়, সেখানে Müllfach-এ মেইল ৩০ দিন পর্যন্ত সংরক্ষিত থাকে!\n"
-        f"• <b>হাই-স্পিড IMAP সিঙ্ক:</b> সরাসরি ডেডিকেটেড মেইল সার্ভারের সাথে লাইভ সংযোগ, ফলে ২ সেকেন্ডে মেসেজ ও ওটিপি চলে আসে।\n"
+        f"• <b>অটো মেইল আনা:</b> Müllfach প্রায় প্রতি মিনিটে নতুন মেইল নিয়ে আসে, বট অফিসিয়াল API দিয়ে তা চ্যাটে পৌঁছে দেয়।\n"
         f"• <b>কাস্টম এড্রেস সাপোর্ট:</b> নিজের পছন্দের নাম বা ইউজারনেম দিয়ে যেকোনো সময় পোস্টফাক তৈরি করার স্বাধীনতা।\n"
         f"• <b>অটো স্প্যাম ও ম্যালওয়্যার প্রোটেকশন:</b> নিরাপদ ব্রাউজিং ও ইনবক্স অভিজ্ঞতা।\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1091,6 +1097,7 @@ async def admin_live_analytics_handler(update: Update, context: ContextTypes.DEF
         f"⏳ <b>একটানা লাইভ চলছে (Uptime):</b> <b>{uptime_text}</b>\n"
         f"🌐 <b>API Sync:</b> <code>{html.escape(LAST_API_STATUS.get('sync', 'N/A'))}</code>\n"
         f"📥 <b>API List:</b> <code>{html.escape(LAST_API_STATUS.get('list', 'N/A'))}</code>\n"
+        f"📊 <b>Müllfach Limit:</b> <code>{html.escape(budget_summary())}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=ADMIN_KEYBOARD)
@@ -1421,7 +1428,7 @@ async def admin_restart_bot_handler(update: Update, context: ContextTypes.DEFAUL
     asyncio.create_task(do_restart())
 
 # ────────────────────────────────────────────────────────────────
-# 🚀 Real-time Background Polling Task (2-3 Seconds Polling)
+# 🚀 Background auto-checker (official Müllfach API, inside its limits)
 # ────────────────────────────────────────────────────────────────
 
 async def forward_mails_to_users(
@@ -1430,11 +1437,12 @@ async def forward_mails_to_users(
     email: str,
     uids: list[int],
     mails: list[dict] | None = None,
+    manual: bool = True,
 ) -> int:
     """Fetches unseen mails for an email address and forwards them immediately to target users."""
     if mails is None:
         last_id = await get_last_seen_id(email)
-        mails = await get_mailbox_messages(client, email, since=last_id)
+        mails = await get_mailbox_messages(client, email, since=last_id, manual=manual)
     if not mails:
         return 0
 
@@ -1447,10 +1455,18 @@ async def forward_mails_to_users(
         if await is_message_seen(email, mid):
             continue
 
-        try:
-            full_mail = await asyncio.wait_for(get_single_mail(client, email, mid), timeout=1.5)
-        except Exception:
-            full_mail = None
+        # The list preview usually already contains the code -> send at once and save
+        # an API request. Only open the full mail when the preview has no code.
+        preview_otp = (
+            extract_otp_code(mail_item.get("subject") or "")
+            or extract_otp_code(mail_item.get("preview") or "")
+        )
+        full_mail = None
+        if not preview_otp:
+            try:
+                full_mail = await get_single_mail(client, email, mid, manual=manual)
+            except Exception:
+                full_mail = None
 
         if full_mail:
             subject = full_mail.get("subject") or "(No Subject)"
@@ -1476,12 +1492,17 @@ async def forward_mails_to_users(
             body_html = ""
 
         otp = (
-            extract_otp_code(subject)
+            preview_otp
+            or (full_mail or {}).get("api_code")
+            or extract_otp_code(subject)
             or extract_otp_code(body_raw, html_content=body_html)
             or extract_otp_code(mail_item.get("preview", ""))
             or extract_otp_code(f"{sender} {subject} {body_raw}", html_content=body_html)
         )
         verify_link = extract_verification_link(body_raw, html_content=body_html)
+        if not verify_link and not otp and full_mail and full_mail.get("api_links"):
+            cand = [u for u in full_mail["api_links"] if re.search(r"verif|confirm|activat|token|magic", u, re.I)]
+            verify_link = cand[0] if cand else None
         service_name, service_icon = detect_service_info(sender, subject, body_raw)
 
         if service_name and otp:
@@ -1606,80 +1627,64 @@ async def forward_mails_to_users(
 
     return forwarded_count
 
-async def background_sync_worker(client: httpx.AsyncClient, active_flag: list[bool]):
-    """Periodically triggers IMAP sync when users are active, with smart backoff on limit"""
-    logger.info("Real-time IMAP sync worker started (4.5s base interval).")
-    while True:
-        sleep_sec = 4.5
+async def _notify_limit_once(bot, email: str, uids: list[int], reason: str, notified: dict):
+    """Tells waiting users once (per pause) that Müllfach's limit is reached."""
+    key = f"{email}:{reason}"
+    if notified.get(email) == key:
+        return
+    notified[email] = key
+    wait_min = max(1, int(seconds_until_auto_ok() // 60) + 1)
+    if reason == "inbox_quota":
+        txt = ("⚠️ <b>আজকের ইনবক্স লিমিট শেষ</b>\n"
+               "Müllfach একদিনে সর্বোচ্চ ১০টি আলাদা ইনবক্স চেক করতে দেয়। "
+               f"<code>{html.escape(email)}</code> এর জন্য ওয়েব লিংকে রিফ্রেশ করে দেখুন।")
+    else:
+        txt = ("⏳ <b>Müllfach লিমিট পূর্ণ</b>\n"
+               f"প্রায় {wait_min} মিনিট পর বট আবার নিজে থেকেই <code>{html.escape(email)}</code> চেক করবে। "
+               "ততক্ষণ জরুরি হলে ওয়েব লিংকে রিফ্রেশ করে দেখুন।")
+    for uid in uids:
         try:
-            if active_flag[0]:
-                ok, reason = await sync_mailbox_with_status(client)
-                if reason == "limit" or reason == "http_429":
-                    # Back off to let muellfach rate-limit window clear
-                    sleep_sec = 12.0
-        except asyncio.CancelledError:
-            break
+            await bot.send_message(chat_id=uid, text=txt, parse_mode=ParseMode.HTML)
         except Exception:
             pass
-        await asyncio.sleep(sleep_sec)
+
 
 async def background_inbox_poller(app: Application):
-    """Polls muellfach.de rapidly for active users and forwards new mails in real-time"""
-    logger.info("Real-time auto-inbox poller started.")
-    
-    timeout_cfg = httpx.Timeout(4.0, connect=2.0)
-    limits_cfg = httpx.Limits(max_keepalive_connections=20, max_connections=30, keepalive_expiry=30.0)
-    async with httpx.AsyncClient(timeout=timeout_cfg, limits=limits_cfg) as client:
-        active_flag = [False]
-        sync_task = asyncio.create_task(background_sync_worker(client, active_flag))
-        try:
-            while True:
-                try:
-                    # Respect global rate-limit cooldown if active
-                    cooldown = is_rate_limited()
-                    if cooldown > 0:
-                        await asyncio.sleep(min(cooldown, 5.0))
+    """Auto-checks ONLY inboxes a user is waiting on (created/opened in the last 10 min),
+    each about every 30s, through the official Müllfach API and inside its limits."""
+    logger.info("Auto inbox checker started (official API, inside Müllfach limits).")
+    notified: dict[str, str] = {}
+    timeout_cfg = httpx.Timeout(8.0, connect=4.0)
+    async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+        while True:
+            try:
+                active_users = await get_active_users_to_poll()
+                email_to_users: dict[str, list[int]] = {}
+                for uid, email in active_users:
+                    if email and is_hot(email):
+                        email_to_users.setdefault(email.lower(), []).append(uid)
+
+                pause = seconds_until_auto_ok()
+                for email, uids in email_to_users.items():
+                    if not due_for_auto_check(email):
                         continue
-
-                    # 1. Fetch active users (recently active within last 48 hours)
-                    active_users = await get_active_users_to_poll()
-                    active_flag[0] = bool(active_users)
-                    if not active_users:
-                        await asyncio.sleep(POLL_INTERVAL)
+                    if pause > 0:
+                        await _notify_limit_once(app.bot, email, uids, "limit", notified)
+                        schedule_next_auto(email, min(max(pause, 30.0), 300.0))
                         continue
-
-                    # Group user_ids by active_email
-                    email_to_users = {}
-                    for uid, email in active_users:
-                        if email not in email_to_users:
-                            email_to_users[email] = []
-                        email_to_users[email].append(uid)
-
-                    # 2. Check inbox for each unique active email smoothly (staggered to avoid burst blocks)
-                    sem = asyncio.Semaphore(5)
-
-                    async def process_user_mailbox(idx: int, email: str, uids: list[int]):
-                        if idx > 0:
-                            await asyncio.sleep(min(idx * 0.12, 1.5))
-                        async with sem:
-                            try:
-                                await forward_mails_to_users(app.bot, client, email, uids)
-                            except Exception as email_err:
-                                logger.error(f"Error polling email {email}: {email_err}")
-
-                    tasks = [
-                        process_user_mailbox(idx, em, us)
-                        for idx, (em, us) in enumerate(email_to_users.items())
-                    ]
-                    if tasks:
-                        await asyncio.gather(*tasks, return_exceptions=True)
-
-                except Exception as e:
-                    logger.error(f"Error in background_inbox_poller loop: {e}")
-
-                await asyncio.sleep(POLL_INTERVAL)
-        finally:
-            sync_task.cancel()
+                    try:
+                        await forward_mails_to_users(app.bot, client, email, uids, manual=False)
+                    except Exception as email_err:
+                        logger.error(f"Error checking {email}: {email_err}")
+                    reason = LAST_LIMIT_REASON.get(email)
+                    if reason in ("inbox_quota", "limit", "hour_budget", "day_budget"):
+                        await _notify_limit_once(app.bot, email, uids, reason, notified)
+                    elif not reason:
+                        notified.pop(email, None)
+                    schedule_next_auto(email)
+            except Exception as e:
+                logger.error(f"Error in background_inbox_poller loop: {e}")
+            await asyncio.sleep(2.0)
 
 async def poller_supervisor(app: Application):
     """Supervises the inbox poller so it automatically recovers from any unexpected errors"""
