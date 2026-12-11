@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/telegram.py": { "maxDuration": 300, "includeFiles": "*.py" },
+    "api/cron.py": { "maxDuration": 60, "includeFiles": "*.py" },
+    "api/setup.py": { "maxDuration": 60, "includeFiles": "*.py" },
+    "api/index.py": { "maxDuration": 20, "includeFiles": "*.py" }
+  },
+  "rewrites": [
+    { "source": "/", "destination": "/api/index" }
+  ]
+}

@@ -1,13 +1,11 @@
 import asyncio
 import html
+import json
 import logging
-import os
 import random
 import re
 import sys
-import threading
-from datetime import datetime
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime, timedelta, timezone
 
 # Enable UTF-8 for console output on Windows
 if sys.platform == "win32":
@@ -58,27 +56,40 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    ApplicationHandlerStop,
     ConversationHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
 from config import (
     ADMIN_ID,
     BOT_TOKEN,
-    DB_PATH,
     DOMAIN,
-    POLL_INTERVAL,
     MUELLFACH_BASE_URL,
 )
 from database import (
+    claim_message,
+    close_pool,
+    get_banned_count,
+    get_gate_flags,
+    get_maintenance,
+    set_banned,
+    set_maintenance,
     clear_all_saved_emails,
+    export_backup_json,
+    load_conv_states,
+    save_conv_state,
+    unclaim_message,
     delete_saved_email,
     get_active_users_to_poll,
     get_all_user_ids,
     get_all_users_stats,
     get_email_by_message_id,
     get_last_seen_id,
+    fetchval as db_fetchval,
+    execute as db_execute,
     get_live_analytics,
     get_or_create_user,
     get_saved_email_by_id,
@@ -86,7 +97,6 @@ from database import (
     get_saved_otp,
     get_top_users,
     init_db,
-    is_message_seen,
     is_username_taken,
     log_user_message,
     mark_message_seen,
@@ -101,17 +111,19 @@ from muellfach import (
     extract_verification_link,
     get_mailbox_messages,
     get_single_mail,
-    is_rate_limited,
     mark_hot,
-    is_hot,
-    due_for_auto_check,
-    schedule_next_auto,
+    claim_auto_check,
+    hot_emails,
+    get_notified,
+    set_notified,
+    get_limit_reason,
+    load_api_status,
     budget_summary,
+    inbox_wait_seconds,
+    is_rate_limited,
+    limit_details,
     seconds_until_auto_ok,
-    LAST_LIMIT_REASON,
     strip_html_tags,
-    sync_mailbox,
-    sync_mailbox_with_status,
 )
 
 # Logging configuration
@@ -120,6 +132,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("MailFuetch")
+
+BD_TZ = timezone(timedelta(hours=6))  # Asia/Dhaka
 
 # Track bot launch time for uptime calculation
 BOT_START_TIME = datetime.now()
@@ -143,6 +157,8 @@ def get_uptime_str() -> str:
 WAITING_BROADCAST = 1
 WAITING_DIRECT_MSG = 2
 WAITING_LOGIN_INPUT = 3
+WAITING_BAN_ID = 4
+WAITING_UNBAN_ID = 5
 
 # Main Reply Keyboard with Native Button Background Colors
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
@@ -181,6 +197,14 @@ ADMIN_KEYBOARD = ReplyKeyboardMarkup(
             KeyboardButton("💬 Send to User", style="primary"),
         ],
         [
+            KeyboardButton("🚫 Ban User", style="danger"),
+            KeyboardButton("✅ Unban User", style="success"),
+        ],
+        [
+            KeyboardButton("🛠 Maintenance", style="primary"),
+            KeyboardButton("📈 Müllfach Limit Today", style="primary"),
+        ],
+        [
             KeyboardButton("🔄 Restart Bot", style="danger"),
             KeyboardButton("🔙 Back to User Menu", style="primary"),
         ],
@@ -209,6 +233,40 @@ def get_main_keyboard(user_id: int):
     if user_id == ADMIN_ID:
         rows.append([KeyboardButton("👑 Admin Panel", style="primary")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+def safe_button_url(url) -> str | None:
+    """Telegram URL buttons: only http/https, no spaces, not absurdly long."""
+    if not url or not isinstance(url, str):
+        return None
+    url = url.strip()
+    if not re.match(r"^https?://[^\s]+$", url, re.I) or len(url) > 2000:
+        return None
+    return url
+
+
+def format_wait(seconds: float) -> str:
+    """'প্রায় 3 মিনিট' / 'প্রায় 40 সেকেন্ড'"""
+    seconds = max(1, int(seconds))
+    if seconds < 60:
+        return f"প্রায় {seconds} সেকেন্ড"
+    return f"প্রায় {(seconds + 59) // 60} মিনিট"
+
+
+async def limit_notice(email: str) -> str | None:
+    """Short user text when the last check of this inbox was skipped by Müllfach limits."""
+    reason = await get_limit_reason(email)
+    if reason == "inbox_quota":
+        return ("⚠️ <b>আজকের ইনবক্স লিমিট শেষ</b>\n"
+                "Müllfach একদিনে সর্বোচ্চ ১০টি আলাদা ইনবক্স চেক করতে দেয়। "
+                "এই ইনবক্সটি আপাতত 🌐 ওয়েব লিংকে রিফ্রেশ করে দেখুন।")
+    if reason in ("limit", "hour_budget", "day_budget", "inbox_budget"):
+        wait = await is_rate_limited()
+        if wait <= 0:
+            wait = await inbox_wait_seconds(email) if reason == "inbox_budget" else await seconds_until_auto_ok()
+        return ("⏳ <b>Müllfach লিমিট পূর্ণ</b>\n"
+                f"{format_wait(wait)} পর আবার চেষ্টা করুন। বট নিজে থেকেও আবার চেক করবে।")
+    return None
+
 
 def make_web_url(username: str) -> str:
     return f"{MUELLFACH_BASE_URL}/postfach/{DOMAIN}/{username}"
@@ -327,7 +385,7 @@ async def create_mail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     await save_email(user_id, email_address, username)
 
     # Auto-check this new inbox for the next 10 minutes (official API, inside Müllfach limits)
-    mark_hot(email_address)
+    await mark_hot(email_address)
 
     success_msg = (
         f"🎉 <b>আপনার নতুন ইমেইল তৈরি হয়েছে!</b>\n"
@@ -417,7 +475,7 @@ async def login_acc_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Save to user's database and set as active email
     await save_email(user_id, email_address, username)
-    mark_hot(email_address)
+    await mark_hot(email_address)
 
     # Fetch existing messages
     async with httpx.AsyncClient() as client:
@@ -528,7 +586,7 @@ async def switch_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     new_active_email = email_record["email"]
     username = email_record["username"]
     await set_active_email(user_id, new_active_email)
-    mark_hot(new_active_email)
+    await mark_hot(new_active_email)
     
     web_url = make_web_url(username)
     
@@ -595,10 +653,17 @@ async def current_inbox_handler(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     async with httpx.AsyncClient() as client:
-        mark_hot(active_email)
+        await mark_hot(active_email)
         mails = await get_mailbox_messages(client, active_email)
         if mails:
             await forward_mails_to_users(context.bot, client, active_email, [user_id], mails=mails)
+    if not mails:
+        note = await limit_notice(active_email)
+        if note:
+            try:
+                await context.bot.send_message(chat_id=user_id, text=note, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
 
     if not mails:
         text = (
@@ -648,7 +713,7 @@ async def current_inbox_handler(update: Update, context: ContextTypes.DEFAULT_TY
             or extract_otp_code(f"{sender} {subject}")
         )
 
-        svc_name, svc_icon = detect_service_info(sender, subject, m.get("preview", ""))
+        svc_name, svc_icon = detect_service_info(sender, subject, m.get("preview", ""), m.get("sender_email", ""))
         icon = svc_icon if svc_name else ("🔑" if item_code else "📖")
 
         display_subj = f"{icon} {subject[:18]}"
@@ -692,10 +757,17 @@ async def check_active_inbox_callback(update: Update, context: ContextTypes.DEFA
     web_url = make_web_url(username)
 
     async with httpx.AsyncClient() as client:
-        mark_hot(active_email)
+        await mark_hot(active_email)
         mails = await get_mailbox_messages(client, active_email)
         if mails:
             await forward_mails_to_users(context.bot, client, active_email, [user_id], mails=mails)
+    if not mails:
+        note = await limit_notice(active_email)
+        if note:
+            try:
+                await context.bot.send_message(chat_id=user_id, text=note, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
 
     if not mails:
         keyboard = InlineKeyboardMarkup([
@@ -742,7 +814,7 @@ async def check_active_inbox_callback(update: Update, context: ContextTypes.DEFA
             or extract_otp_code(f"{sender} {subject}")
         )
 
-        svc_name, svc_icon = detect_service_info(sender, subject, m.get("preview", ""))
+        svc_name, svc_icon = detect_service_info(sender, subject, m.get("preview", ""), m.get("sender_email", ""))
         icon = svc_icon if svc_name else ("🔑" if item_code else "📖")
 
         display_subj = f"{icon} {subject[:18]}"
@@ -810,8 +882,11 @@ async def read_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
     verify_link = extract_verification_link(raw_body, html_content=body_html)
+    if not verify_link and mail_data.get("api_links"):
+        cand = [u for u in mail_data["api_links"] if re.search(r"verif|confirm|activat|token|magic", u, re.I)]
+        verify_link = cand[0] if cand else None
 
-    service_name, service_icon = detect_service_info(sender, subject, raw_body)
+    service_name, service_icon = detect_service_info(sender, subject, raw_body, mail_data.get("sender_email", ""))
 
     header_title = f"{service_icon} <b>{service_name} ইমেইল বিবরণ:</b>" if service_name else "✉️ <b>ইমেইল বিবরণ:</b>"
     code_label = f"{service_name} OTP" if service_name else "OTP / Code"
@@ -842,11 +917,12 @@ async def read_mail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     keyboard_rows = []
     if otp:
         keyboard_rows.append([
-            InlineKeyboardButton(f"📋 {otp}", copy_text=CopyTextButton(text=otp), style="success")
+            InlineKeyboardButton("📋 Copy Code", copy_text=CopyTextButton(text=str(otp)), style="success")
         ])
+    verify_link = safe_button_url(verify_link)
     if verify_link:
         keyboard_rows.append([
-            InlineKeyboardButton("🔗 Verify Now", url=verify_link, style="success")
+            InlineKeyboardButton("🔗 Open Link", url=verify_link, style="success")
         ])
     keyboard_rows.append([
         InlineKeyboardButton("⬅️ ইনবক্স", callback_data="check_active_inbox", style="primary"),
@@ -1066,7 +1142,7 @@ async def admin_panel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"• 📬 আজকের মোট রিসিভ মেসেজ: <b>{analytics['today_messages']}</b> টি\n"
         f"• ⚡ বর্তমানে অটো-লিসেনার সক্রিয়: <b>{analytics['listening_now']}</b> টি মেইলে\n"
         f"• ⏳ একটানা লাইভ চলছে (Uptime): <b>{uptime_text}</b>\n"
-        f"• 🔄 এক ক্লিকে বট রিস্টার্ট ও আপডেট নোটিশ পাঠাতে <b>🔄 Restart Bot</b> চাপুন।\n"
+        f"• 🛠 মেইনটেন্যান্স মোড: <b>{'চালু 🔴' if await get_maintenance() else 'বন্ধ 🟢'}</b> · 🚫 ব্লক ইউজার: <b>{await get_banned_count()}</b> জন\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"নিচের বাটনগুলো দিয়ে যেকোনো সেকশনে প্রবেশ করুন 👇"
     )
@@ -1084,6 +1160,8 @@ async def admin_live_analytics_handler(update: Update, context: ContextTypes.DEF
 
     analytics = await get_live_analytics()
     uptime_text = get_uptime_str()
+    await load_api_status()
+    limit_text = await budget_summary()
 
     text = (
         f"📊 <b>MailFuetch লাইভ সিস্টেম অ্যানালিটিক্স:</b>\n"
@@ -1097,48 +1175,43 @@ async def admin_live_analytics_handler(update: Update, context: ContextTypes.DEF
         f"⏳ <b>একটানা লাইভ চলছে (Uptime):</b> <b>{uptime_text}</b>\n"
         f"🌐 <b>API Sync:</b> <code>{html.escape(LAST_API_STATUS.get('sync', 'N/A'))}</code>\n"
         f"📥 <b>API List:</b> <code>{html.escape(LAST_API_STATUS.get('list', 'N/A'))}</code>\n"
-        f"📊 <b>Müllfach Limit:</b> <code>{html.escape(budget_summary())}</code>\n"
+        f"📊 <b>Müllfach Limit:</b> <code>{html.escape(limit_text)}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=ADMIN_KEYBOARD)
 
 async def admin_backup_db_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Sends current SQLite database file to Admin directly in chat"""
+    """Sends a JSON export of all database tables to the Admin (Vercel: Postgres, no .db file)"""
     user = update.effective_user
     if user.id != ADMIN_ID:
         return
 
-    if not os.path.exists(DB_PATH):
-        await update.message.reply_text("❌ ডাটাবেজ ফাইল পাওয়া যায়নি!", reply_markup=ADMIN_KEYBOARD)
-        return
-
     status_msg = await update.message.reply_text("⏳ ডাটাবেজ ব্যাকআপ তৈরি হচ্ছে...")
-
-    file_size_kb = os.path.getsize(DB_PATH) / 1024
-    size_str = f"{file_size_kb:.1f} KB" if file_size_kb < 1024 else f"{(file_size_kb/1024):.2f} MB"
-    timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    backup_filename = f"mailfuetch_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-
     try:
-        with open(DB_PATH, "rb") as db_file:
-            caption = (
-                f"💾 <b>MailFuetch Database Backup</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📅 তারিখ ও সময়: <code>{timestamp_str}</code>\n"
-                f"📦 ফাইল সাইজ: <b>{size_str}</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"<i>এই ফাইলটিতে সমস্ত ইউজার ও সেভ করা মেইলের রেকর্ড সংরক্ষিত আছে।</i>"
-            )
-            await context.bot.send_document(
-                chat_id=user.id,
-                document=db_file,
-                filename=backup_filename,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-            )
+        payload, counts = await export_backup_json()
+        file_size_kb = len(payload) / 1024
+        size_str = f"{file_size_kb:.1f} KB" if file_size_kb < 1024 else f"{(file_size_kb/1024):.2f} MB"
+        timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        backup_filename = f"mailfuetch_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        caption = (
+            f"💾 <b>MailFuetch Database Backup</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📅 তারিখ ও সময়: <code>{timestamp_str}</code>\n"
+            f"📦 ফাইল সাইজ: <b>{size_str}</b>\n"
+            f"👥 ইউজার: <b>{counts.get('users', 0)}</b> · ✉️ সেভ মেইল: <b>{counts.get('saved_emails', 0)}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"<i>এই ফাইলটিতে সমস্ত ইউজার ও সেভ করা মেইলের রেকর্ড সংরক্ষিত আছে।</i>"
+        )
+        await context.bot.send_document(
+            chat_id=user.id,
+            document=payload,
+            filename=backup_filename,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+        )
         await status_msg.delete()
     except Exception as e:
-        await status_msg.edit_text(f"❌ ব্যাকআপ ফাইল পাঠাতে সমস্যা হয়েছে: {e}")
+        await status_msg.edit_text(f"❌ ব্যাকআপ ফাইল পাঠাতে সমস্যা হয়েছে: {e}")
 
 async def admin_back_to_user_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Switches back to user main menu"""
@@ -1364,68 +1437,20 @@ async def cancel_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE
     return ConversationHandler.END
 
 async def admin_restart_bot_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Restarts the bot with 1 click and notifies all active users"""
+    """Vercel version: there is no long-running process to restart."""
     user = update.effective_user
     if user.id != ADMIN_ID:
         await update.message.reply_text("⛔ আপনি এই অ্যাকশনটি চালানোর জন্য অনুমোদিত নন।")
         return
 
-    status_msg = await update.message.reply_text(
-        "⏳ <b>বট রিস্টার্ট প্রক্রিয়া শুরু হচ্ছে...</b>\n\n"
-        "সমস্ত রেজিস্টার্ড ইউজারদের নোটিফিকেশন পাঠানো হচ্ছে, অনুগ্রহ করে একটু অপেক্ষা করুন...",
+    await update.message.reply_text(
+        "✅ <b>রিস্টার্টের দরকার নেই!</b>\n\n"
+        "বট এখন Vercel-এ চলছে। প্রতিটি মেসেজে Vercel নিজে থেকেই নতুন করে বট চালু করে, "
+        "তাই বট কখনো আটকে থাকে না। নতুন কোড দিতে চাইলে GitHub-এ ফাইল আপলোড করুন, "
+        "Vercel অটোমেটিক নতুন ভার্সন চালু করবে।",
         parse_mode=ParseMode.HTML,
+        reply_markup=ADMIN_KEYBOARD,
     )
-
-    # 1. Fetch all users
-    user_ids = await get_all_user_ids()
-    notified_count = 0
-
-    notice_msg = (
-        "📢 <b>সিস্টেম আপডেট নোটিফিকেশন:</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━\n"
-        "🛠️ <b>বটের সিস্টেম আপডেট চলছে!</b>\n\n"
-        "অনুগ্রহ করে একটু অপেক্ষা করুন। খুব দ্রুতই সমস্ত সার্ভিস স্বয়ংক্রিয়ভাবে আবার সচল হয়ে যাবে।\n\n"
-        "ধন্যবাদ আপনার ধৈর্য্যের জন্য! ❤️\n"
-        "━━━━━━━━━━━━━━━━━━━━━\n"
-        "🤖 <i>MailFuetch Pro Team</i>"
-    )
-
-    # Send notice to all users except the admin (admin gets live status)
-    for uid in user_ids:
-        if uid == ADMIN_ID:
-            continue
-        try:
-            await context.bot.send_message(
-                chat_id=uid,
-                text=notice_msg,
-                parse_mode=ParseMode.HTML,
-            )
-            notified_count += 1
-            await asyncio.sleep(0.04)  # Rate limit protection (25 msgs/sec)
-        except Exception:
-            pass
-
-    await status_msg.edit_text(
-        f"✅ <b>মোট {notified_count} জন ইউজারকে আপডেট নোটিশ পাঠানো হয়েছে!</b>\n\n"
-        f"🔄 <b>বট এখন রিস্টার্ট নিচ্ছে...</b>\n"
-        f"কয়েক সেকেন্ডের মধ্যে নতুন প্রসেসে বট স্বয়ংক্রিয়ভাবে চালু হয়ে যাবে।",
-        parse_mode=ParseMode.HTML,
-    )
-
-    async def do_restart():
-        await asyncio.sleep(1.5)  # Telegram delivery buffer
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except Exception:
-            pass
-        try:
-            os.execv(sys.executable, [sys.executable] + sys.argv)
-        except Exception as e:
-            logger.error(f"os.execv failed: {e}. Falling back to sys.exit(0)")
-            sys.exit(0)
-
-    asyncio.create_task(do_restart())
 
 # ────────────────────────────────────────────────────────────────
 # 🚀 Background auto-checker (official Müllfach API, inside its limits)
@@ -1452,7 +1477,8 @@ async def forward_mails_to_users(
         if not mid:
             continue
 
-        if await is_message_seen(email, mid):
+        # Atomic claim: if a parallel invocation already took this mail, skip it
+        if not await claim_message(email, mid):
             continue
 
         # The list preview usually already contains the code -> send at once and save
@@ -1500,10 +1526,11 @@ async def forward_mails_to_users(
             or extract_otp_code(f"{sender} {subject} {body_raw}", html_content=body_html)
         )
         verify_link = extract_verification_link(body_raw, html_content=body_html)
-        if not verify_link and not otp and full_mail and full_mail.get("api_links"):
+        if not verify_link and full_mail and full_mail.get("api_links"):
             cand = [u for u in full_mail["api_links"] if re.search(r"verif|confirm|activat|token|magic", u, re.I)]
             verify_link = cand[0] if cand else None
-        service_name, service_icon = detect_service_info(sender, subject, body_raw)
+        verify_link = safe_button_url(verify_link)
+        service_name, service_icon = detect_service_info(sender, subject, body_raw, mail_item.get("sender_email", ""))
 
         if service_name and otp:
             title_header = f"{service_icon} <b>{service_name} ভেরিফিকেশন কোড এসেছে!</b>"
@@ -1528,7 +1555,7 @@ async def forward_mails_to_users(
         elif verify_link:
             otp_section = (
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔗 <b>Verification Link:</b> নিচের <b>🔗 Verify Now</b> বাটনে চাপুন\n"
+                f"🔗 <b>Verification Link:</b> নিচের <b>🔗 Open Link</b> বাটনে চাপুন\n"
             )
 
         body_snippet = (
@@ -1556,15 +1583,15 @@ async def forward_mails_to_users(
         if otp:
             keyboard_rows.append([
                 InlineKeyboardButton(
-                    f"📋 {otp}",
-                    copy_text=CopyTextButton(text=otp),
+                    "📋 Copy Code",
+                    copy_text=CopyTextButton(text=str(otp)),
                     style="success",
                 )
             ])
         if verify_link:
             keyboard_rows.append([
                 InlineKeyboardButton(
-                    "🔗 Verify Now",
+                    "🔗 Open Link",
                     url=verify_link,
                     style="success",
                 )
@@ -1619,6 +1646,8 @@ async def forward_mails_to_users(
                 except Exception as plain_err:
                     logger.error(f"Error sending plain text mail to user {uid}: {plain_err}")
 
+        if not sent_any:
+            await unclaim_message(email, mid)   # let a later check try again
         if sent_any:
             forwarded_count += 1
             await mark_message_seen(email, mid, otp=otp)
@@ -1627,20 +1656,149 @@ async def forward_mails_to_users(
 
     return forwarded_count
 
-async def _notify_limit_once(bot, email: str, uids: list[int], reason: str, notified: dict):
+# ────────────────────────────────────────────────────────────────
+# 🚫 Ban / ✅ Unban · 🛠 Maintenance · 📈 Müllfach Limit Today (admin)
+# ────────────────────────────────────────────────────────────────
+
+BANNED_TEXT = "⛔ আপনাকে এই বট ব্যবহার করা থেকে ব্লক করা হয়েছে।"
+MAINTENANCE_TEXT = (
+    "🛠 <b>বট এখন মেইনটেন্যান্সে আছে।</b>\n"
+    "অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন। ধন্যবাদ! ❤️"
+)
+
+
+async def gatekeeper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Group -2: blocked users and maintenance mode. Admin is never blocked."""
+    user = update.effective_user
+    if not user or user.id == ADMIN_ID:
+        return
+    try:
+        banned, maintenance = await get_gate_flags(user.id)
+    except Exception:
+        return
+    if not banned and not maintenance:
+        return
+    text = BANNED_TEXT if banned else MAINTENANCE_TEXT
+    try:
+        if update.callback_query:
+            await update.callback_query.answer(
+                re.sub(r"<[^>]+>", "", text)[:190], show_alert=True)
+        elif update.effective_message:
+            await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    raise ApplicationHandlerStop
+
+
+async def admin_ban_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "🚫 <b>ইউজার ব্লক করুন:</b>\n\n"
+        "যে ইউজারকে ব্লক করতে চান তার <b>User ID</b> (শুধু সংখ্যা) লিখে পাঠান।\n"
+        "💡 User ID পাবেন <b>👥 Users List</b> থেকে।\n\n"
+        "<i>(বাতিল করতে /cancel লিখুন)</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    return WAITING_BAN_ID
+
+
+async def admin_unban_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "✅ <b>ইউজার আনব্লক করুন:</b>\n\n"
+        "যে ইউজারকে আনব্লক করতে চান তার <b>User ID</b> (শুধু সংখ্যা) লিখে পাঠান।\n\n"
+        "<i>(বাতিল করতে /cancel লিখুন)</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    return WAITING_UNBAN_ID
+
+
+async def _ban_process(update: Update, context: ContextTypes.DEFAULT_TYPE, ban: bool):
+    if update.effective_user.id != ADMIN_ID:
+        return ConversationHandler.END
+    raw = (update.message.text or "").strip()
+    if not raw.isdigit():
+        await update.message.reply_text(
+            "❌ User ID শুধুমাত্র সংখ্যা হতে হবে! আবার লিখুন অথবা /cancel লিখুন:")
+        return WAITING_BAN_ID if ban else WAITING_UNBAN_ID
+    target = int(raw)
+    if ban and target == ADMIN_ID:
+        await update.message.reply_text("❌ নিজেকে ব্লক করা যাবে না।", reply_markup=ADMIN_KEYBOARD)
+        return ConversationHandler.END
+    existed = await set_banned(target, ban)
+    note = "" if existed else "\n<i>(এই আইডি এখনো বট স্টার্ট করেনি, তবে আগেই সেভ করা হলো)</i>"
+    if ban:
+        txt = f"🚫 <b>ইউজার ব্লক করা হয়েছে!</b>\n🆔 <code>{target}</code>\nসে এখন বট ব্যবহার করতে পারবে না, অটো-ফরওয়ার্ড ও ব্রডকাস্টও পাবে না।{note}"
+    else:
+        txt = f"✅ <b>ইউজার আনব্লক করা হয়েছে!</b>\n🆔 <code>{target}</code>\nসে আবার স্বাভাবিকভাবে বট ব্যবহার করতে পারবে।{note}"
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=ADMIN_KEYBOARD)
+    return ConversationHandler.END
+
+
+async def admin_ban_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _ban_process(update, context, True)
+
+
+async def admin_unban_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _ban_process(update, context, False)
+
+
+async def admin_maintenance_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    new_state = not await get_maintenance()
+    await set_maintenance(new_state)
+    if new_state:
+        txt = ("🛠 <b>মেইনটেন্যান্স মোড চালু 🔴</b>\n\n"
+               "সাধারণ ইউজাররা এখন 'বট মেইনটেন্যান্সে আছে' মেসেজ পাবে। আপনি (অ্যাডমিন) সব কিছু ব্যবহার করতে পারবেন।\n"
+               "বন্ধ করতে আবার <b>🛠 Maintenance</b> চাপুন।")
+    else:
+        txt = ("✅ <b>মেইনটেন্যান্স মোড বন্ধ 🟢</b>\n\n"
+               "সব ইউজার আবার স্বাভাবিকভাবে বট ব্যবহার করতে পারবে।")
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=ADMIN_KEYBOARD)
+
+
+async def admin_limit_today_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    d = await limit_details()
+    if d["paused"] and d["pause_until"]:
+        until = datetime.fromtimestamp(d["pause_until"], tz=timezone.utc).astimezone(BD_TZ)
+        pause_txt = f"🔴 হ্যাঁ — {until.strftime('%I:%M:%S %p')} (BD সময়) পর্যন্ত ({format_wait(d['wait_seconds'])})"
+    elif d["wait_seconds"] > 0:
+        pause_txt = f"🟠 লিমিট পূর্ণ — {format_wait(d['wait_seconds'])} পর আবার চালু"
+    else:
+        pause_txt = "🟢 না, স্বাভাবিক চলছে"
+    txt = (
+        "📈 <b>Müllfach Limit Today</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏱ <b>এই ঘণ্টায়:</b> ব্যবহার <b>{d['hour_used']}</b> / 60 · বাকি <b>{d['hour_left']}</b>\n"
+        f"📅 <b>গত ২৪ ঘণ্টায়:</b> ব্যবহার <b>{d['day_used']}</b> / 300 · বাকি <b>{d['day_left']}</b>\n"
+        f"📬 <b>আলাদা ইনবক্স (২৪ ঘণ্টা):</b> ব্যবহার <b>{d['inboxes_used']}</b> / 10 · বাকি <b>{d['inboxes_left']}</b>\n"
+        f"⏸ <b>429 বিরতি:</b> {pause_txt}\n"
+        f"⚡ <b>এখন অপেক্ষমাণ ইনবক্স (অটো-চেক):</b> <b>{d['hot']}</b> টি\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>বাটন চাপার জন্য ৮টি রিকোয়েস্ট সবসময় রিজার্ভ রাখা হয়।</i>"
+    )
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=ADMIN_KEYBOARD)
+
+
+async def _notify_limit_once(bot, email: str, uids: list[int], reason: str):
     """Tells waiting users once (per pause) that Müllfach's limit is reached."""
     key = f"{email}:{reason}"
-    if notified.get(email) == key:
+    if await get_notified(email) == key:
         return
-    notified[email] = key
-    wait_min = max(1, int(seconds_until_auto_ok() // 60) + 1)
+    await set_notified(email, key)
+    wait_txt = format_wait(await seconds_until_auto_ok())
     if reason == "inbox_quota":
         txt = ("⚠️ <b>আজকের ইনবক্স লিমিট শেষ</b>\n"
                "Müllfach একদিনে সর্বোচ্চ ১০টি আলাদা ইনবক্স চেক করতে দেয়। "
                f"<code>{html.escape(email)}</code> এর জন্য ওয়েব লিংকে রিফ্রেশ করে দেখুন।")
     else:
         txt = ("⏳ <b>Müllfach লিমিট পূর্ণ</b>\n"
-               f"প্রায় {wait_min} মিনিট পর বট আবার নিজে থেকেই <code>{html.escape(email)}</code> চেক করবে। "
+               f"{wait_txt} পর বট আবার নিজে থেকেই <code>{html.escape(email)}</code> চেক করবে। "
                "ততক্ষণ জরুরি হলে ওয়েব লিংকে রিফ্রেশ করে দেখুন।")
     for uid in uids:
         try:
@@ -1649,171 +1807,175 @@ async def _notify_limit_once(bot, email: str, uids: list[int], reason: str, noti
             pass
 
 
-async def background_inbox_poller(app: Application):
-    """Auto-checks ONLY inboxes a user is waiting on (created/opened in the last 10 min),
-    each about every 30s, through the official Müllfach API and inside its limits."""
-    logger.info("Auto inbox checker started (official API, inside Müllfach limits).")
-    notified: dict[str, str] = {}
+async def auto_check_round(bot, client: httpx.AsyncClient) -> dict:
+    """One pass over inboxes a user is waiting on (created/opened in the last 10 min,
+    auto-forward on). Each inbox is checked at most once per ~30s across ALL instances."""
+    stats = {"hot": 0, "checked": 0, "forwarded": 0, "paused": 0}
+    hot = set(await hot_emails())
+    if not hot:
+        return stats
+    email_to_users: dict[str, list[int]] = {}
+    for uid, email in await get_active_users_to_poll():
+        if email and email.lower() in hot:
+            email_to_users.setdefault(email.lower(), []).append(uid)
+    stats["hot"] = len(email_to_users)
+
+    for email, uids in email_to_users.items():
+        pause = await seconds_until_auto_ok()
+        if pause > 0:
+            # take the slot so the notice/skip happens once per slot, then wait out the pause
+            if await claim_auto_check(email, min(max(pause, 30.0), 300.0)):
+                await _notify_limit_once(bot, email, uids, "limit")
+                stats["paused"] += 1
+            continue
+        if not await claim_auto_check(email):
+            continue   # not due yet, or another invocation is checking it right now
+        stats["checked"] += 1
+        try:
+            stats["forwarded"] += await forward_mails_to_users(bot, client, email, uids, manual=False)
+        except Exception as email_err:
+            logger.error(f"Error checking {email}: {email_err}")
+        reason = await get_limit_reason(email)
+        if reason in ("inbox_quota", "limit", "hour_budget", "day_budget"):
+            await _notify_limit_once(bot, email, uids, reason)
+        elif not reason:
+            if await get_notified(email):
+                await set_notified(email, None)
+    return stats
+
+
+async def run_auto_check(bot, rounds: int = 2, gap: float = 30.0) -> list[dict]:
+    """Called by /api/cron (once a minute): check now, wait ~30s, check again."""
+    results = []
     timeout_cfg = httpx.Timeout(8.0, connect=4.0)
     async with httpx.AsyncClient(timeout=timeout_cfg) as client:
-        while True:
+        for i in range(rounds):
+            started = asyncio.get_running_loop().time()
             try:
-                active_users = await get_active_users_to_poll()
-                email_to_users: dict[str, list[int]] = {}
-                for uid, email in active_users:
-                    if email and is_hot(email):
-                        email_to_users.setdefault(email.lower(), []).append(uid)
-
-                pause = seconds_until_auto_ok()
-                for email, uids in email_to_users.items():
-                    if not due_for_auto_check(email):
-                        continue
-                    if pause > 0:
-                        await _notify_limit_once(app.bot, email, uids, "limit", notified)
-                        schedule_next_auto(email, min(max(pause, 30.0), 300.0))
-                        continue
-                    try:
-                        await forward_mails_to_users(app.bot, client, email, uids, manual=False)
-                    except Exception as email_err:
-                        logger.error(f"Error checking {email}: {email_err}")
-                    reason = LAST_LIMIT_REASON.get(email)
-                    if reason in ("inbox_quota", "limit", "hour_budget", "day_budget"):
-                        await _notify_limit_once(app.bot, email, uids, reason, notified)
-                    elif not reason:
-                        notified.pop(email, None)
-                    schedule_next_auto(email)
+                results.append(await auto_check_round(bot, client))
             except Exception as e:
-                logger.error(f"Error in background_inbox_poller loop: {e}")
-            await asyncio.sleep(2.0)
+                logger.error(f"auto_check_round failed: {e}", exc_info=True)
+                results.append({"error": type(e).__name__})
+            if i < rounds - 1:
+                spent = asyncio.get_running_loop().time() - started
+                await asyncio.sleep(max(0.0, gap - spent))
+    return results
 
-async def poller_supervisor(app: Application):
-    """Supervises the inbox poller so it automatically recovers from any unexpected errors"""
-    while True:
+
+# ────────────────────────────────────────────────────────────────
+# Persistent conversations (login / broadcast / direct message)
+# Vercel keeps nothing in memory between messages, so the "waiting for input"
+# step of each conversation is stored in Postgres (table conv_state).
+# Behaviour matches PTB ConversationHandler (per chat + per user, no re-entry,
+# other commands still work while waiting, /cancel ends it).
+# ────────────────────────────────────────────────────────────────
+
+class _Conv:
+    def __init__(self, name, entry_filter, entry_command, entry_cb, states, cancel_cb):
+        self.name = name
+        self.entry_filter = entry_filter
+        self.entry_command = entry_command
+        self.entry_cb = entry_cb
+        self.states = states          # {state_int: callback}
+        self.cancel_cb = cancel_cb
+
+
+CONVERSATIONS = [
+    _Conv("broadcast_conv", filters.Regex(r"^📢 Broadcast$"), "broadcast",
+          admin_broadcast_prompt, {WAITING_BROADCAST: admin_broadcast_process}, cancel_admin_action),
+    _Conv("direct_msg_conv", filters.Regex(r"^💬 Send to User$"), "send",
+          admin_direct_msg_prompt, {WAITING_DIRECT_MSG: admin_direct_msg_process}, cancel_admin_action),
+    _Conv("ban_conv", filters.Regex(r"^🚫 Ban User$"), "ban",
+          admin_ban_prompt, {WAITING_BAN_ID: admin_ban_process}, cancel_admin_action),
+    _Conv("unban_conv", filters.Regex(r"^✅ Unban User$"), "unban",
+          admin_unban_prompt, {WAITING_UNBAN_ID: admin_unban_process}, cancel_admin_action),
+    _Conv("login_acc_conv", filters.Regex(r"^(🔑 Login Acc|Login Acc|/login)$"), "login",
+          login_acc_prompt, {WAITING_LOGIN_INPUT: login_acc_process}, cancel_login_acc),
+]
+
+
+def _ids(update: Update):
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or not user:
+        return None
+    return chat.id, user.id
+
+
+async def _store_result(conv: _Conv, ids, result):
+    if result is None or result == ConversationHandler.END:
+        await save_conv_state(conv.name, ids[0], ids[1], None)
+    else:
+        await save_conv_state(conv.name, ids[0], ids[1], result)
+
+
+async def conversation_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs in handler group -1 before everything else."""
+    msg = update.message
+    if not msg or not msg.text:
+        return
+    ids = _ids(update)
+    if not ids:
+        return
+    text = msg.text
+    is_command = text.startswith("/")
+    command = text[1:].split()[0].split("@")[0].lower() if is_command else ""
+    active = await load_conv_states(*ids)
+
+    # 1. A conversation is waiting for input → it gets the message (first one wins, like PTB order)
+    for conv in CONVERSATIONS:
+        state = active.get(conv.name)
+        if state is None:
+            continue
+        if is_command:
+            if command == "cancel":
+                await conv.cancel_cb(update, context)
+                await save_conv_state(conv.name, ids[0], ids[1], None)
+                raise ApplicationHandlerStop
+            continue  # other commands are handled normally, conversation stays open
+        cb = conv.states.get(int(state))
+        if cb is None:
+            await save_conv_state(conv.name, ids[0], ids[1], None)
+            continue
+        result = await cb(update, context)
+        await _store_result(conv, ids, result)
+        raise ApplicationHandlerStop
+
+    # 2. Entry points of conversations that are not active
+    for conv in CONVERSATIONS:
+        if conv.name in active:
+            continue
+        hit = (is_command and command == conv.entry_command) or (not is_command and conv.entry_filter.check_update(update))
+        if not hit and conv.name == "login_acc_conv" and text.strip() == "/login":
+            hit = True
+        if hit:
+            result = await conv.entry_cb(update, context)
+            await _store_result(conv, ids, result)
+            raise ApplicationHandlerStop
+
+
+# ────────────────────────────────────────────────────────────────
+# Application factory (built fresh for every Vercel invocation)
+# ────────────────────────────────────────────────────────────────
+
+async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err_msg = str(context.error)
+    if "Message is not modified" in err_msg:
+        return  # Benign Telegram error when refresh button is tapped with identical inbox content
+    logger.error("Exception while handling an update:", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
         try:
-            await background_inbox_poller(app)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.error(f"background_inbox_poller crashed: {e}. Restarting poller in 5s...", exc_info=True)
-            await asyncio.sleep(5)
+            await update.effective_message.reply_text(
+                "⚠️ দুঃখিত, কোনো সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।"
+            )
+        except Exception:
+            pass
 
-# ────────────────────────────────────────────────────────────────
-# Lightweight Health Check Server (For Render Web Service Port Binding)
-# ────────────────────────────────────────────────────────────────
 
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"MailFuetch Bot is running live!")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        # Suppress HTTP log noise in Render console
-        pass
-
-def start_health_server():
-    port = int(os.environ.get("PORT", 10000))
-    try:
-        server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-        logger.info(f"Health server successfully listening on port {port}")
-        server.serve_forever()
-    except Exception as e:
-        logger.error(f"Health server error on port {port}: {e}")
-
-async def keep_alive_pinger():
-    """Pings external Render URL every 10 minutes to prevent free-tier spin down"""
-    render_url = os.environ.get("RENDER_EXTERNAL_URL")
-    if not render_url:
-        return
-    logger.info(f"Keep-alive pinger active for: {render_url}")
-    async with httpx.AsyncClient() as client:
-        while True:
-            await asyncio.sleep(600)  # Ping every 10 mins (Render sleeps after 15 mins)
-            try:
-                r = await client.get(render_url, timeout=10.0)
-                logger.info(f"Keep-alive ping status: {r.status_code}")
-            except Exception as e:
-                logger.debug(f"Keep-alive ping error: {e}")
-
-# ────────────────────────────────────────────────────────────────
-# Application Startup and Main
-# ────────────────────────────────────────────────────────────────
-
-async def post_init(application: Application):
-    """Initializes database, sets command menu to only /start, and spawns background polling worker"""
-    await init_db()
-    try:
-        await application.bot.set_my_commands([
-            BotCommand("start", "Start the bot")
-        ])
-    except Exception as e:
-        logger.warning(f"Could not set bot commands: {e}")
-    asyncio.create_task(poller_supervisor(application))
-    asyncio.create_task(keep_alive_pinger())
-
-def main():
-    if not BOT_TOKEN:
-        print("\n" + "=" * 60)
-        print("❌ ERROR: BOT_TOKEN is not set!")
-        print("Please set your BOT_TOKEN in the '.env' file or in config.py")
-        print("Example: BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz")
-        print("=" * 60 + "\n")
-        return
-
-    # Start health check server in background thread for Render Web Service
-    threading.Thread(target=start_health_server, daemon=True).start()
-
-    # Build Telegram application
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-
-    # 1. Admin Conversation Handlers
-    broadcast_conv = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^📢 Broadcast$"), admin_broadcast_prompt),
-            CommandHandler("broadcast", admin_broadcast_prompt),
-        ],
-        states={
-            WAITING_BROADCAST: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_broadcast_process)
-            ]
-        },
-        fallbacks=[CommandHandler("cancel", cancel_admin_action)],
-    )
-    app.add_handler(broadcast_conv)
-
-    direct_msg_conv = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^💬 Send to User$"), admin_direct_msg_prompt),
-            CommandHandler("send", admin_direct_msg_prompt),
-        ],
-        states={
-            WAITING_DIRECT_MSG: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_direct_msg_process)
-            ]
-        },
-        fallbacks=[CommandHandler("cancel", cancel_admin_action)],
-    )
-    app.add_handler(direct_msg_conv)
-
-    # 1.1 User Login Account Conversation Handler
-    login_acc_conv = ConversationHandler(
-        entry_points=[
-            MessageHandler(filters.Regex(r"^(🔑 Login Acc|Login Acc|/login)$"), login_acc_prompt),
-            CommandHandler("login", login_acc_prompt),
-        ],
-        states={
-            WAITING_LOGIN_INPUT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, login_acc_process)
-            ]
-        },
-        fallbacks=[CommandHandler("cancel", cancel_login_acc)],
-    )
-    app.add_handler(login_acc_conv)
+def register_handlers(app: Application):
+    # 0. Persistent conversations (login / broadcast / direct message) — before everything
+    app.add_handler(TypeHandler(Update, gatekeeper), group=-2)
+    app.add_handler(TypeHandler(Update, conversation_router), group=-1)
 
     # 2. Admin Action Handlers
     app.add_handler(CommandHandler("admin", admin_panel_handler))
@@ -1825,6 +1987,10 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^🏆 Top (10 )?Users$"), admin_top_users_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^💾 Database Backup$"), admin_backup_db_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^🔄 Restart Bot$"), admin_restart_bot_handler))
+    app.add_handler(MessageHandler(filters.Regex(r"^🛠 Maintenance$"), admin_maintenance_toggle))
+    app.add_handler(CommandHandler("maintenance", admin_maintenance_toggle))
+    app.add_handler(MessageHandler(filters.Regex(r"^📈 Müllfach Limit Today$"), admin_limit_today_handler))
+    app.add_handler(CommandHandler("limit", admin_limit_today_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^🔙 Back to User Menu$"), admin_back_to_user_menu))
 
     # 3. Email Creation Handlers (1-Click)
@@ -1839,7 +2005,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"Delete Mailbox"), delete_mailbox_handler))
     app.add_handler(MessageHandler(filters.Regex(r"Setting Fuetch"), setting_fuetch_handler))
 
-    # 3. Callback Handlers
+    # 5. Callback Handlers
     app.add_handler(CallbackQueryHandler(switch_mail_callback, pattern=r"^switch_mail:\d+$"))
     app.add_handler(CallbackQueryHandler(check_active_inbox_callback, pattern=r"^check_active_inbox$"))
     app.add_handler(CallbackQueryHandler(read_mail_callback, pattern=r"^read_mail:\d+$"))
@@ -1851,23 +2017,81 @@ def main():
     app.add_handler(CallbackQueryHandler(back_to_settings_callback, pattern=r"^back_to_settings$"))
     app.add_handler(CallbackQueryHandler(close_menu_callback, pattern=r"^close_menu$"))
 
-    async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-        err_msg = str(context.error)
-        if "Message is not modified" in err_msg:
-            return  # Benign Telegram error when refresh button is tapped with identical inbox content
-        logger.error("Exception while handling an update:", exc_info=context.error)
-        if isinstance(update, Update) and update.effective_message:
-            try:
-                await update.effective_message.reply_text(
-                    "⚠️ দুঃখিত, কোনো সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।"
-                )
-            except Exception:
-                pass
+    app.add_error_handler(_error_handler)
 
-    app.add_error_handler(error_handler)
 
-    logger.info("MailFuetch Bot is starting polling...")
-    app.run_polling()
+async def build_application(bot=None) -> Application:
+    """Builds and initializes the PTB Application (no polling, no updater)."""
+    if not BOT_TOKEN and bot is None:
+        raise RuntimeError("BOT_TOKEN is not set (Vercel → Settings → Environment Variables)")
+    builder = Application.builder().updater(None)
+    if bot is not None:
+        builder = builder.bot(bot)
+    else:
+        builder = builder.token(BOT_TOKEN)
+    app = builder.build()
+    register_handlers(app)
+    await init_db()
+    # Skip one getMe call per invocation: reuse the bot profile cached in the DB
+    try:
+        from telegram import User as _TgUser
+        cached = await db_fetchval("SELECT txt FROM mf_state WHERE k = 'bot_me'")
+        if cached and not getattr(app.bot, "_bot_initialized", True):
+            app.bot._bot_user = _TgUser.de_json(json.loads(cached), app.bot)
+            app.bot._bot_initialized = True
+    except Exception:
+        pass
+    await app.initialize()
+    # Uptime = time since the bot first ran on Vercel (each invocation is a new process)
+    global BOT_START_TIME
+    try:
+        first = await db_fetchval(
+            "INSERT INTO mf_state (k, num) VALUES ('first_start', EXTRACT(EPOCH FROM now())) "
+            "ON CONFLICT (k) DO UPDATE SET k = mf_state.k RETURNING num")
+        if first:
+            BOT_START_TIME = datetime.fromtimestamp(float(first))
+    except Exception:
+        pass
+    try:
+        me = app.bot.bot
+        await db_execute(
+            "INSERT INTO mf_state (k, txt) VALUES ('bot_me', $1) ON CONFLICT (k) DO UPDATE SET txt = EXCLUDED.txt",
+            json.dumps(me.to_dict()),
+        )
+    except Exception:
+        pass
+    return app
 
-if __name__ == "__main__":
-    main()
+
+async def process_update_json(data: dict, bot=None):
+    """Entry for /api/telegram: one Telegram update → handlers → done."""
+    app = await build_application(bot=bot)
+    try:
+        update = Update.de_json(data, app.bot)
+        await app.process_update(update)
+    finally:
+        try:
+            await app.shutdown()
+        except Exception:
+            pass
+        await close_pool()
+
+
+async def cron_entry(bot=None, rounds: int = 2, gap: float = 30.0):
+    """Entry for /api/cron."""
+    app = await build_application(bot=bot)
+    try:
+        return await run_auto_check(app.bot, rounds=rounds, gap=gap)
+    finally:
+        try:
+            await app.shutdown()
+        except Exception:
+            pass
+        await close_pool()
+
+
+async def set_bot_commands(app: Application):
+    try:
+        await app.bot.set_my_commands([BotCommand("start", "Start the bot")])
+    except Exception as e:
+        logger.warning(f"Could not set bot commands: {e}")

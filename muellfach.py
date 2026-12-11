@@ -1,17 +1,10 @@
 import re
 import html
 import time
-import asyncio
 import logging
 from datetime import datetime
 import httpx
-from config import (
-    MUELLFACH_BASE_URL,
-    MUELLFACH_AJAX_URL,
-    MUELLFACH_API_V1_URL,
-    MUELLFACH_SYNC_URL,
-    MUELLFACH_API_URL,
-)
+from config import MUELLFACH_API_V1_URL
 
 logger = logging.getLogger("MuellfachAPI")
 
@@ -105,10 +98,18 @@ def _normalize_mail_detail(item: dict) -> dict:
 # ────────────────────────────────────────────────────────────────
 # Official Müllfach API v1 client — stays INSIDE the published limits
 # (https://www.muellfach.de/api-doku):
-#   60 requests/hour per IP, 300/day per IP, 10 different inboxes/day per IP,
+#   60 requests/hour, 300/day, 10 different inboxes/day,
 #   30 checks per inbox per hour (total). New mail is fetched by Müllfach
 #   about once per minute, so checking an inbox more often than ~30s is useless.
+#
+# VERCEL VERSION: every serverless instance shares ONE budget stored in Postgres.
+# A request is only sent after an atomic check+record inside a DB transaction
+# (advisory lock), so all instances together never go over the limits, no matter
+# how many instances or outbound IPs Vercel uses.
 # ────────────────────────────────────────────────────────────────
+
+import json as _json
+import database as _db
 
 API_HEADERS = {
     "User-Agent": "MailPrimeBot/2.0 (Telegram temp-mail bot)",
@@ -121,228 +122,350 @@ INBOXES_PER_DAY = 10
 PER_INBOX_HOURLY = 30
 
 RESERVE_FOR_MANUAL = 8         # keep a few requests for button presses (Refresh / Read)
-PER_INBOX_SOFT_CAP = 24        # stay below the 30/hour per-inbox limit
+PER_INBOX_SOFT_CAP = 24        # auto checks stay below the 30/hour per-inbox limit
 INBOX_CACHE_SEC = 25.0         # same inbox is never asked twice within 25s
 HOT_WINDOW_SEC = 10 * 60       # auto-check an inbox for 10 min after the user used it
 AUTO_INTERVAL_SEC = 30.0       # auto-check each waiting inbox every 30s
 
-
-class _Budget:
-    """Local mirror of Müllfach's limits + whatever the server tells us in headers."""
-
-    def __init__(self):
-        self.req_times: list[float] = []            # all requests (rolling 24h)
-        self.inbox_times: dict[str, list[float]] = {}
-        self.inbox_first_seen: dict[str, float] = {}  # rolling 24h distinct inboxes
-        self.server_remaining: int | None = None
-        self.server_reset: float = 0.0              # unix time
-        self.paused_until: float = 0.0              # monotonic, after a 429
-
-    def _prune(self):
-        now = time.time()
-        self.req_times = [t for t in self.req_times if now - t < 86400]
-        for k in list(self.inbox_times):
-            self.inbox_times[k] = [t for t in self.inbox_times[k] if now - t < 3600]
-            if not self.inbox_times[k]:
-                del self.inbox_times[k]
-        for k in list(self.inbox_first_seen):
-            if now - self.inbox_first_seen[k] >= 86400:
-                del self.inbox_first_seen[k]
-
-    def used_last_hour(self) -> int:
-        now = time.time()
-        return sum(1 for t in self.req_times if now - t < 3600)
-
-    def hourly_remaining(self) -> int:
-        self._prune()
-        local = HOURLY_LIMIT - self.used_last_hour()
-        if self.server_remaining is not None and time.time() < self.server_reset:
-            return min(local, self.server_remaining)
-        return local
-
-    def daily_remaining(self) -> int:
-        self._prune()
-        return DAILY_LIMIT - len(self.req_times)
-
-    def inboxes_left_today(self) -> int:
-        self._prune()
-        return INBOXES_PER_DAY - len(self.inbox_first_seen)
-
-    def wait_seconds(self) -> float:
-        """How long until we may send anything at all (0 = now)."""
-        rem = self.paused_until - time.monotonic()
-        if rem > 0:
-            return rem
-        if self.hourly_remaining() <= 0:
-            if self.server_reset > time.time():
-                return self.server_reset - time.time() + 1
-            oldest = min((t for t in self.req_times if time.time() - t < 3600), default=time.time())
-            return max(1.0, 3600 - (time.time() - oldest))
-        if self.daily_remaining() <= 0:
-            oldest = min(self.req_times, default=time.time())
-            return max(60.0, 86400 - (time.time() - oldest))
-        return 0.0
-
-    def can_spend(self, email: str | None, manual: bool) -> tuple[bool, str]:
-        if self.wait_seconds() > 0:
-            return False, "limit"
-        reserve = 0 if manual else RESERVE_FOR_MANUAL
-        if self.hourly_remaining() <= reserve:
-            return False, "hour_budget"
-        if self.daily_remaining() <= reserve:
-            return False, "day_budget"
-        if email:
-            email = email.lower()
-            if email not in self.inbox_first_seen and self.inboxes_left_today() <= 0:
-                return False, "inbox_quota"
-            if len(self.inbox_times.get(email, [])) >= (PER_INBOX_HOURLY - 2 if manual else PER_INBOX_SOFT_CAP):
-                return False, "inbox_budget"
-        return True, ""
-
-    def record(self, email: str | None):
-        now = time.time()
-        self.req_times.append(now)
-        if email:
-            email = email.lower()
-            self.inbox_times.setdefault(email, []).append(now)
-            self.inbox_first_seen.setdefault(email, now)
-
-    def read_headers(self, resp: httpx.Response):
-        try:
-            rem = resp.headers.get("X-RateLimit-Remaining")
-            reset = resp.headers.get("X-RateLimit-Reset")
-            if rem is not None:
-                self.server_remaining = int(rem)
-            if reset is not None:
-                self.server_reset = float(reset)
-        except Exception:
-            pass
-
-    def on_429(self, resp: httpx.Response):
-        try:
-            retry_after = float(resp.headers.get("Retry-After", "60") or 60)
-        except Exception:
-            retry_after = 60.0
-        self.paused_until = time.monotonic() + max(5.0, retry_after)
-        self.server_remaining = 0
-        return retry_after
+_BUDGET_LOCK_KEY = 7710002
 
 
-BUDGET = _Budget()
-_API_LOCK = asyncio.Lock()
-_INBOX_CACHE: dict[str, tuple[float, list]] = {}   # email -> (monotonic ts, normalized mails)
-_HOT: dict[str, float] = {}                         # email -> monotonic expiry
-_NEXT_AUTO: dict[str, float] = {}                   # email -> monotonic time of next auto check
+def _now() -> float:
+    return time.time()
 
 
-def mark_hot(email: str, seconds: float = HOT_WINDOW_SEC):
-    """Call when a user creates / opens / switches to an inbox: it gets auto-checked for 10 min."""
-    if not email:
-        return
-    email = email.lower()
-    _HOT[email] = max(_HOT.get(email, 0.0), time.monotonic() + seconds)
-    _NEXT_AUTO.setdefault(email, 0.0)
+async def _state_get(con, k: str):
+    row = await con.fetchrow("SELECT num, txt FROM mf_state WHERE k = $1", k)
+    return (row[0], row[1]) if row else (None, None)
 
 
-def is_hot(email: str) -> bool:
-    exp = _HOT.get((email or "").lower())
-    if exp is None:
-        return False
-    if exp < time.monotonic():
-        _HOT.pop(email.lower(), None)
-        _NEXT_AUTO.pop(email.lower(), None)
-        return False
-    return True
-
-
-def hot_remaining_sec(email: str) -> int:
-    exp = _HOT.get((email or "").lower(), 0.0)
-    return max(0, int(exp - time.monotonic()))
-
-
-def due_for_auto_check(email: str) -> bool:
-    return time.monotonic() >= _NEXT_AUTO.get((email or "").lower(), 0.0)
-
-
-def schedule_next_auto(email: str, delay: float = AUTO_INTERVAL_SEC):
-    _NEXT_AUTO[(email or "").lower()] = time.monotonic() + delay
-
-
-def is_rate_limited() -> float:
-    """Seconds until any request is allowed again (0.0 = allowed now)."""
-    return BUDGET.wait_seconds()
-
-
-def seconds_until_auto_ok() -> float:
-    """Rough wait until the auto-checker may spend a request again."""
-    w = BUDGET.wait_seconds()
-    if w > 0:
-        return w
-    need = RESERVE_FOR_MANUAL + 1 - BUDGET.hourly_remaining()
-    if need <= 0:
-        return 0.0
-    now = time.time()
-    last_hour = sorted(t for t in BUDGET.req_times if now - t < 3600)
-    if len(last_hour) >= need:
-        return max(1.0, 3600 - (now - last_hour[need - 1]))
-    return 60.0
-
-
-def budget_summary() -> str:
-    return (
-        f"hour {max(0, BUDGET.hourly_remaining())}/{HOURLY_LIMIT}, "
-        f"day {max(0, BUDGET.daily_remaining())}/{DAILY_LIMIT}, "
-        f"inboxes {max(0, BUDGET.inboxes_left_today())}/{INBOXES_PER_DAY}, "
-        f"waiting inboxes {sum(1 for e in list(_HOT) if is_hot(e))}"
+async def _state_set(con, k: str, num=None, txt=None):
+    await con.execute(
+        "INSERT INTO mf_state (k, num, txt) VALUES ($1, $2, $3) "
+        "ON CONFLICT (k) DO UPDATE SET num = EXCLUDED.num, txt = EXCLUDED.txt",
+        k, num, txt,
     )
 
 
-LAST_LIMIT_REASON: dict[str, str] = {}   # email -> last reason a check was skipped
+async def set_api_status(key: str, text: str):
+    LAST_API_STATUS[key] = text
+    try:
+        pool = await _db.get_pool()
+        async with pool.acquire() as con:
+            await _state_set(con, f"status:{key}", None, text)
+    except Exception:
+        pass
 
+
+async def load_api_status() -> dict:
+    """Admin panel: latest status written by ANY instance."""
+    try:
+        rows = await _db.fetch("SELECT k, txt FROM mf_state WHERE k LIKE 'status:%'")
+        for r in rows:
+            LAST_API_STATUS[r[0].split(":", 1)[1]] = r[1] or ""
+    except Exception:
+        pass
+    return LAST_API_STATUS
+
+
+async def _counts(con, email: str | None) -> dict:
+    row = await con.fetchrow(
+        """
+        SELECT
+          COUNT(*) FILTER (WHERE ts >= now() - interval '1 hour')                          AS hour_used,
+          COUNT(*) FILTER (WHERE ts >= now() - interval '1 day')                           AS day_used,
+          COUNT(DISTINCT email) FILTER (WHERE ts >= now() - interval '1 day' AND email IS NOT NULL) AS inboxes_used,
+          COUNT(*) FILTER (WHERE ts >= now() - interval '1 hour' AND email = $1)           AS inbox_hour,
+          BOOL_OR(email = $1 AND ts >= now() - interval '1 day')                           AS inbox_known
+        FROM mf_requests
+        WHERE ts >= now() - interval '1 day'
+        """,
+        (email or "").lower() or None,
+    )
+    pause_until, _ = await _state_get(con, "pause_until")
+    srv_rem, _ = await _state_get(con, "server_remaining")
+    srv_reset, _ = await _state_get(con, "server_reset")
+    now = _now()
+    hour_rem = HOURLY_LIMIT - int(row["hour_used"] or 0)
+    if srv_rem is not None and srv_reset and now < srv_reset:
+        hour_rem = min(hour_rem, int(srv_rem))
+    return {
+        "hour_used": int(row["hour_used"] or 0),
+        "day_used": int(row["day_used"] or 0),
+        "hour_rem": hour_rem,
+        "day_rem": DAILY_LIMIT - int(row["day_used"] or 0),
+        "inboxes_left": INBOXES_PER_DAY - int(row["inboxes_used"] or 0),
+        "inbox_hour": int(row["inbox_hour"] or 0),
+        "inbox_known": bool(row["inbox_known"]),
+        "pause_rem": max(0.0, (pause_until or 0) - now),
+        "srv_reset": srv_reset or 0,
+    }
+
+
+async def _wait_seconds(con) -> float:
+    c = await _counts(con, None)
+    if c["pause_rem"] > 0:
+        return c["pause_rem"]
+    if c["hour_rem"] <= 0:
+        if c["srv_reset"] > _now():
+            return c["srv_reset"] - _now() + 1
+        oldest = await con.fetchval(
+            "SELECT EXTRACT(EPOCH FROM MIN(ts)) FROM mf_requests WHERE ts >= now() - interval '1 hour'")
+        return max(1.0, 3600 - (_now() - float(oldest or _now())))
+    if c["day_rem"] <= 0:
+        oldest = await con.fetchval(
+            "SELECT EXTRACT(EPOCH FROM MIN(ts)) FROM mf_requests WHERE ts >= now() - interval '1 day'")
+        return max(60.0, 86400 - (_now() - float(oldest or _now())))
+    return 0.0
+
+
+async def _try_spend(email: str | None, manual: bool) -> tuple[bool, str]:
+    """Atomic: check every limit and record the request in ONE transaction."""
+    email = (email or "").lower() or None
+    pool = await _db.get_pool()
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute("SELECT pg_advisory_xact_lock($1)", _BUDGET_LOCK_KEY)
+            if await _wait_seconds(con) > 0:
+                return False, "limit"
+            c = await _counts(con, email)
+            reserve = 0 if manual else RESERVE_FOR_MANUAL
+            if c["hour_rem"] <= reserve:
+                return False, "hour_budget"
+            if c["day_rem"] <= reserve:
+                return False, "day_budget"
+            if email:
+                if not c["inbox_known"] and c["inboxes_left"] <= 0:
+                    return False, "inbox_quota"
+                cap = PER_INBOX_HOURLY - 2 if manual else PER_INBOX_SOFT_CAP
+                if c["inbox_hour"] >= cap:
+                    return False, "inbox_budget"
+            await con.execute("INSERT INTO mf_requests (email) VALUES ($1)", email)
+            # keep the table small
+            await con.execute("DELETE FROM mf_requests WHERE ts < now() - interval '2 days'")
+    return True, ""
+
+
+async def _after_response(resp: httpx.Response):
+    pool = await _db.get_pool()
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute("SELECT pg_advisory_xact_lock($1)", _BUDGET_LOCK_KEY)
+            try:
+                rem = resp.headers.get("X-RateLimit-Remaining")
+                reset = resp.headers.get("X-RateLimit-Reset")
+                if rem is not None and reset is not None:
+                    await _state_set(con, "server_remaining", float(int(rem)))
+                    await _state_set(con, "server_reset", float(reset))
+            except Exception:
+                pass
+            if resp.status_code == 429:
+                try:
+                    retry_after = float(resp.headers.get("Retry-After", "60") or 60)
+                except Exception:
+                    retry_after = 60.0
+                await _state_set(con, "pause_until", _now() + max(5.0, retry_after))
+                await _state_set(con, "server_remaining", 0.0)
+                if not resp.headers.get("X-RateLimit-Reset"):
+                    await _state_set(con, "server_reset", _now() + max(5.0, retry_after))
+                return retry_after
+    return None
+
+
+# ── hot inboxes (the ones a user is waiting on) ────────────────────────────────
+
+async def mark_hot(email: str, seconds: float = HOT_WINDOW_SEC):
+    """Call when a user creates / opens / switches to an inbox: auto-checked for 10 min."""
+    if not email:
+        return
+    await _db.execute(
+        """
+        INSERT INTO mf_hot (email, hot_until, next_auto)
+        VALUES ($1, now() + make_interval(secs => $2), now())
+        ON CONFLICT (email) DO UPDATE
+           SET hot_until = GREATEST(mf_hot.hot_until, EXCLUDED.hot_until)
+        """,
+        email.lower(), float(seconds),
+    )
+
+
+async def is_hot(email: str) -> bool:
+    v = await _db.fetchval("SELECT hot_until > now() FROM mf_hot WHERE email = $1", (email or "").lower())
+    return bool(v)
+
+
+async def hot_remaining_sec(email: str) -> int:
+    v = await _db.fetchval(
+        "SELECT EXTRACT(EPOCH FROM (hot_until - now())) FROM mf_hot WHERE email = $1", (email or "").lower())
+    return max(0, int(v or 0))
+
+
+async def due_for_auto_check(email: str) -> bool:
+    v = await _db.fetchval(
+        "SELECT hot_until > now() AND next_auto <= now() FROM mf_hot WHERE email = $1", (email or "").lower())
+    return bool(v)
+
+
+async def claim_auto_check(email: str, delay: float = AUTO_INTERVAL_SEC) -> bool:
+    """Atomically take the next auto check for an inbox (two overlapping cron
+    invocations can never both check the same inbox in the same 30s slot)."""
+    v = await _db.fetchval(
+        """
+        UPDATE mf_hot SET next_auto = now() + make_interval(secs => $2)
+        WHERE email = $1 AND hot_until > now() AND next_auto <= now()
+        RETURNING email
+        """,
+        (email or "").lower(), float(delay),
+    )
+    return v is not None
+
+
+async def schedule_next_auto(email: str, delay: float = AUTO_INTERVAL_SEC):
+    await _db.execute(
+        "UPDATE mf_hot SET next_auto = now() + make_interval(secs => $2) WHERE email = $1",
+        (email or "").lower(), float(delay),
+    )
+
+
+async def hot_emails() -> list[str]:
+    rows = await _db.fetch("SELECT email FROM mf_hot WHERE hot_until > now()")
+    await _db.execute("DELETE FROM mf_hot WHERE hot_until < now() - interval '1 day'")
+    return [r[0] for r in rows]
+
+
+async def get_notified(email: str) -> str | None:
+    return await _db.fetchval("SELECT notified FROM mf_hot WHERE email = $1", (email or "").lower())
+
+
+async def set_notified(email: str, key: str | None):
+    await _db.execute("UPDATE mf_hot SET notified = $2 WHERE email = $1", (email or "").lower(), key)
+
+
+async def get_limit_reason(email: str) -> str | None:
+    return await _db.fetchval("SELECT last_reason FROM mf_hot WHERE email = $1", (email or "").lower())
+
+
+async def _set_limit_reason(email: str | None, reason: str | None):
+    if not email:
+        return
+    try:
+        await _db.execute("UPDATE mf_hot SET last_reason = $2 WHERE email = $1", email.lower(), reason)
+    except Exception:
+        pass
+
+
+async def inbox_wait_seconds(email: str) -> float:
+    """Seconds until this inbox's oldest request of the last hour ages out."""
+    oldest = await _db.fetchval(
+        "SELECT EXTRACT(EPOCH FROM MIN(ts)) FROM mf_requests "
+        "WHERE email = $1 AND ts >= now() - interval '1 hour'", (email or "").lower())
+    if not oldest:
+        return 60.0
+    return max(30.0, float(oldest) + 3600 - _now())
+
+
+# ── budget info ────────────────────────────────────────────────────────────────
+
+async def is_rate_limited() -> float:
+    """Seconds until any request is allowed again (0.0 = allowed now)."""
+    pool = await _db.get_pool()
+    async with pool.acquire() as con:
+        return await _wait_seconds(con)
+
+
+async def seconds_until_auto_ok() -> float:
+    """Rough wait until the auto-checker may spend a request again."""
+    pool = await _db.get_pool()
+    async with pool.acquire() as con:
+        w = await _wait_seconds(con)
+        if w > 0:
+            return w
+        c = await _counts(con, None)
+        need = RESERVE_FOR_MANUAL + 1 - c["hour_rem"]
+        if need <= 0:
+            return 0.0
+        rows = await con.fetch(
+            "SELECT EXTRACT(EPOCH FROM ts) FROM mf_requests WHERE ts >= now() - interval '1 hour' ORDER BY ts LIMIT $1",
+            need,
+        )
+        if len(rows) >= need:
+            return max(1.0, 3600 - (_now() - float(rows[need - 1][0])))
+        return 60.0
+
+
+async def limit_details() -> dict:
+    """Admin '📈 Müllfach Limit Today' view."""
+    pool = await _db.get_pool()
+    async with pool.acquire() as con:
+        c = await _counts(con, None)
+        pause_until, _ = await _state_get(con, "pause_until")
+        wait = await _wait_seconds(con)
+    hot = await _db.fetchval("SELECT COUNT(*) FROM mf_hot WHERE hot_until > now()")
+    return {
+        "hour_used": min(HOURLY_LIMIT, c["hour_used"]),
+        "hour_left": max(0, c["hour_rem"]),
+        "day_used": min(DAILY_LIMIT, c["day_used"]),
+        "day_left": max(0, c["day_rem"]),
+        "inboxes_used": INBOXES_PER_DAY - c["inboxes_left"],
+        "inboxes_left": max(0, c["inboxes_left"]),
+        "paused": c["pause_rem"] > 0,
+        "pause_until": pause_until if c["pause_rem"] > 0 else None,
+        "wait_seconds": wait,
+        "hot": int(hot or 0),
+    }
+
+
+async def budget_summary() -> str:
+    pool = await _db.get_pool()
+    async with pool.acquire() as con:
+        c = await _counts(con, None)
+    hot = await _db.fetchval("SELECT COUNT(*) FROM mf_hot WHERE hot_until > now()")
+    return (
+        f"hour {max(0, c['hour_rem'])}/{HOURLY_LIMIT}, "
+        f"day {max(0, c['day_rem'])}/{DAILY_LIMIT}, "
+        f"inboxes {max(0, c['inboxes_left'])}/{INBOXES_PER_DAY}, "
+        f"waiting inboxes {int(hot or 0)}"
+    )
+
+
+# ── the single gate for every Müllfach request ─────────────────────────────────
 
 async def _api_get(client: httpx.AsyncClient, path: str, params: dict | None,
                    email: str | None, manual: bool, status_key: str):
-    """Single gate for every Müllfach request. Returns parsed JSON or None."""
-    async with _API_LOCK:
-        ok, reason = BUDGET.can_spend(email, manual)
-        if not ok:
-            LAST_API_STATUS[status_key] = f"Skipped ({reason}) · {budget_summary()}"
-            if email:
-                LAST_LIMIT_REASON[email.lower()] = reason
-            return None
-        BUDGET.record(email)
+    ok, reason = await _try_spend(email, manual)
+    if not ok:
+        await set_api_status(status_key, f"Skipped ({reason}) · {await budget_summary()}")
+        await _set_limit_reason(email, reason)
+        return None
     try:
         resp = await client.get(f"{MUELLFACH_API_V1_URL}{path}", params=params,
                                 headers=API_HEADERS, timeout=8.0)
     except Exception as e:
-        LAST_API_STATUS[status_key] = f"Error: {type(e).__name__}"
+        await set_api_status(status_key, f"Error: {type(e).__name__}")
         logger.warning(f"Müllfach API {path} error: {e}")
         return None
-    BUDGET.read_headers(resp)
+    ra = await _after_response(resp)
     if resp.status_code == 429:
-        ra = BUDGET.on_429(resp)
-        LAST_API_STATUS[status_key] = f"HTTP 429 – pausing {int(ra)}s (Müllfach limit)"
+        await set_api_status(status_key, f"HTTP 429 – pausing {int(ra or 60)}s (Müllfach limit)")
         logger.warning(f"Müllfach API 429 on {path}, pausing {ra}s as requested")
-        if email:
-            LAST_LIMIT_REASON[email.lower()] = "limit"
+        await _set_limit_reason(email, "limit")
         return None
     try:
         data = resp.json()
     except Exception:
-        LAST_API_STATUS[status_key] = f"HTTP {resp.status_code} (bad JSON)"
+        await set_api_status(status_key, f"HTTP {resp.status_code} (bad JSON)")
         return None
     if resp.status_code != 200 or not data.get("ok"):
-        LAST_API_STATUS[status_key] = f"HTTP {resp.status_code}: {data.get('error') or data.get('message')}"
+        await set_api_status(status_key, f"HTTP {resp.status_code}: {data.get('error') or data.get('message')}")
         return None
-    if email:
-        LAST_LIMIT_REASON.pop(email.lower(), None)
+    await _set_limit_reason(email, None)
     return data
 
 
 async def sync_mailbox_with_status(client: httpx.AsyncClient) -> tuple[bool, str]:
     """Kept for compatibility. The official API has no sync call: Müllfach fetches
     new mail by itself about once per minute, so this does nothing and costs nothing."""
-    LAST_API_STATUS["sync"] = "Auto (Müllfach fetches mail ~1×/min) · " + budget_summary()
+    await set_api_status("sync", "Auto (Müllfach fetches mail ~1×/min)")
     return True, "auto"
 
 
@@ -351,24 +474,46 @@ async def sync_mailbox(client: httpx.AsyncClient):
     return ok
 
 
+async def _cache_get(email: str):
+    row = await _db.fetchrow(
+        "SELECT EXTRACT(EPOCH FROM (now() - fetched_at)), mails FROM mf_cache WHERE email = $1", email)
+    if not row:
+        return None, None
+    try:
+        mails = _json.loads(row[1]) if isinstance(row[1], str) else (row[1] or [])
+    except Exception:
+        mails = []
+    return float(row[0]), mails
+
+
+async def _cache_put(email: str, mails: list):
+    await _db.execute(
+        "INSERT INTO mf_cache (email, fetched_at, mails) VALUES ($1, now(), $2::jsonb) "
+        "ON CONFLICT (email) DO UPDATE SET fetched_at = now(), mails = EXCLUDED.mails",
+        email, _json.dumps(mails, ensure_ascii=False, default=str),
+    )
+
+
 async def get_mailbox_messages(client: httpx.AsyncClient, email: str, since: int = 0,
                                manual: bool = True):
-    """Lists mails of an inbox (newest first). Uses a 25s cache per inbox so button
-    spam or the auto-checker never asks Müllfach for the same inbox too often."""
+    """Lists mails of an inbox (newest first). A 25s cache per inbox (in the DB, shared
+    by all instances) so button spam or the auto-checker never asks Müllfach too often."""
     key = (email or "").lower()
-    cached = _INBOX_CACHE.get(key)
-    if cached and time.monotonic() - cached[0] < INBOX_CACHE_SEC:
-        return [m for m in cached[1] if (m.get("id") or 0) > since]
+    age, cached = await _cache_get(key)
+    if cached is not None and age is not None and age < INBOX_CACHE_SEC:
+        return [m for m in cached if (m.get("id") or 0) > since]
 
     data = await _api_get(client, f"/inbox/{email}", {"limit": 25}, email, manual, "list")
     if data is None:
-        if cached:
-            return [m for m in cached[1] if (m.get("id") or 0) > since]
+        if cached is not None:
+            return [m for m in cached if (m.get("id") or 0) > since]
         return []
     raw_mails = data.get("mails", []) or []
     mails = [_normalize_mail_summary(m) for m in raw_mails if isinstance(m, dict)]
-    _INBOX_CACHE[key] = (time.monotonic(), mails)
-    LAST_API_STATUS["list"] = f"OK ({len(mails)} mails) · {budget_summary()}"
+    for m in mails:
+        m.pop("raw", None)          # keep the cache small and JSON-safe
+    await _cache_put(key, mails)
+    await set_api_status("list", f"OK ({len(mails)} mails)")
     return [m for m in mails if (m.get("id") or 0) > since]
 
 
@@ -573,7 +718,9 @@ KNOWN_SERVICES = [
     ("Instagram", "📸", ["instagram"]),
     ("WhatsApp", "💬", ["whatsapp"]),
     ("Google", "🇬", ["google", "gmail", "youtube"]),
-    ("Facebook", "👥", [r"\bfacebook\b", r"\bmeta\b"]),
+    # Meta account mails (also sent from facebookmail.com) are used for Instagram too
+    ("Meta / Instagram", "📸", [r"\bmeta\b", "account.meta.com", "metamail.com", r"\bmeta account", "accountscenter"]),
+    ("Facebook", "👥", [r"\bfacebook\b", "facebookmail"]),
     ("Telegram", "✈️", ["telegram"]),
     ("TikTok", "🎵", ["tiktok", "byteplus"]),
     ("X (Twitter)", "✖️", ["twitter", r"\bx\b"]),
@@ -602,7 +749,37 @@ GENERIC_NAMES = {
     "support", "service", "team", "info", "mailer", "system", "admin", "mail"
 }
 
-def detect_service_info(sender: str, subject: str, body: str = "") -> tuple[str, str]:
+_META_HINT_RE = re.compile(r"\binstagram\b|\bmeta\b(?!\s+platforms)|accounts\s*cent(?:er|re)|account\.meta\.com", re.I)
+_FB_ONLY_RE = re.compile(r"\bfacebook\b", re.I)
+
+
+def detect_service_info(sender: str, subject: str, body: str = "", sender_email: str = "") -> tuple[str, str]:
+    """
+    Brand label for a mail. Meta account mails come from facebookmail.com too, but
+    are mostly used for Instagram/Meta accounts, so they are shown as
+    "Meta / Instagram". "Facebook" only when the mail clearly talks about Facebook
+    and nothing about Meta/Instagram.
+    """
+    name, icon = _detect_service_raw(sender, subject, body)
+    if name == "Instagram":
+        return name, icon
+    sender_all = f"{sender or ''} {sender_email or ''}".lower()
+    from_meta_family = (
+        name in ("Facebook", "Meta / Instagram")
+        or "facebookmail" in sender_all
+        or re.search(r"\bmeta\b|metamail|\bfacebook\b", sender_all)
+    )
+    if not from_meta_family:
+        return name, icon
+    text = f"{subject or ''} {body or ''}"
+    if re.search(r"\bmeta\b", sender_all) or _META_HINT_RE.search(text):
+        return "Meta / Instagram", "📸"
+    if _FB_ONLY_RE.search(f"{sender or ''} {text}"):
+        return "Facebook", "👥"
+    return "Meta / Instagram", "📸"
+
+
+def _detect_service_raw(sender: str, subject: str, body: str = "") -> tuple[str, str]:
     """
     Accurately detects service brand name and icon.
     Prioritizes sender and subject so footer links (like 'Follow us on Facebook')
