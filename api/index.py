@@ -23,13 +23,15 @@ async def _check():
         await database.close_pool()
 
 
+from config import DATABASE_URL  # noqa: E402
+
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         info = {
             "ok": True,
             "service": "MailPrime bot on Vercel",
             "env": {k: bool(os.getenv(k)) for k in ("BOT_TOKEN", "ADMIN_ID", "WEBHOOK_SECRET", "CRON_SECRET")},
-            "postgres_url_set": bool(os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")),
+            "postgres_url_set": bool(DATABASE_URL),
         }
         info.update(run(_check()))
         send(self, 200, info)
