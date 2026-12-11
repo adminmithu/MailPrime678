@@ -12,13 +12,19 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "8929349073"))
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")   # Telegram sends it back in a header
 CRON_SECRET = os.getenv("CRON_SECRET", "")         # protects /api/cron and /api/setup
 
-# Neon / Vercel Postgres sets POSTGRES_URL (pooled) and DATABASE_URL automatically
-DATABASE_URL = (
-    os.getenv("POSTGRES_URL")
-    or os.getenv("DATABASE_URL")
-    or os.getenv("POSTGRES_URL_NON_POOLING")
-    or ""
-)
+# Neon / Vercel Postgres sets POSTGRES_URL / DATABASE_URL automatically.
+# A Vercel "Connection Name" prefix (e.g. STORAGE_DATABASE_URL) is also accepted.
+def _find_db_url():
+    for k in ("POSTGRES_URL", "DATABASE_URL", "POSTGRES_URL_NON_POOLING"):
+        if os.getenv(k):
+            return os.getenv(k)
+    for suffix in ("_POSTGRES_URL", "_DATABASE_URL", "_POSTGRES_URL_NON_POOLING"):
+        for k, v in sorted(os.environ.items()):
+            if k.endswith(suffix) and v and v.startswith(("postgres://", "postgresql://")):
+                return v
+    return ""
+
+DATABASE_URL = _find_db_url()
 
 # Domain & Platform Configuration
 DOMAIN = os.getenv("DOMAIN", "muellfach.de")
